@@ -1,6 +1,74 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
+import { createScenery } from './scenery.js'
+import { createVehicle } from './vehicle.js'
+
+const AMBIENT_OCCLUSION_SHADER = {
+  uniforms: {
+    tDiffuse: { value: null },
+    tDepth: { value: null },
+    resolution: { value: new THREE.Vector2(1, 1) },
+    cameraNear: { value: 1 },
+    cameraFar: { value: 10000 },
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform sampler2D tDepth;
+    uniform vec2 resolution;
+    uniform float cameraNear;
+    uniform float cameraFar;
+    varying vec2 vUv;
+
+    float viewDepth(float depth) {
+      float z = depth * 2.0 - 1.0;
+      return (2.0 * cameraNear * cameraFar) /
+        (cameraFar + cameraNear - z * (cameraFar - cameraNear));
+    }
+
+    float sampleOcclusion(vec2 pixelOffset, float centerDepth) {
+      vec2 uv = clamp(vUv + pixelOffset / resolution, vec2(0.0), vec2(1.0));
+      float depth = texture2D(tDepth, uv).x;
+      if (depth >= 0.999999) return 0.0;
+      float difference = centerDepth - viewDepth(depth);
+      return smoothstep(0.018, 0.16, difference) *
+        (1.0 - smoothstep(0.32, 0.9, difference));
+    }
+
+    void main() {
+      vec4 color = texture2D(tDiffuse, vUv);
+      float depth = texture2D(tDepth, vUv).x;
+      if (depth >= 0.999999) {
+        gl_FragColor = color;
+        return;
+      }
+
+      float centerDepth = viewDepth(depth);
+      float occlusion = 0.0;
+      occlusion += sampleOcclusion(vec2(1.5, 0.0), centerDepth);
+      occlusion += sampleOcclusion(vec2(-1.5, 0.0), centerDepth);
+      occlusion += sampleOcclusion(vec2(0.0, 1.5), centerDepth);
+      occlusion += sampleOcclusion(vec2(0.0, -1.5), centerDepth);
+      occlusion += sampleOcclusion(vec2(3.5, 0.0), centerDepth);
+      occlusion += sampleOcclusion(vec2(-3.5, 0.0), centerDepth);
+      occlusion += sampleOcclusion(vec2(0.0, 3.5), centerDepth);
+      occlusion += sampleOcclusion(vec2(0.0, -3.5), centerDepth);
+
+      float ambient = 1.0 - min(occlusion * 0.026, 0.2);
+      gl_FragColor = vec4(color.rgb * ambient, color.a);
+    }
+  `,
+}
 
 const ORIGIN_LAT = 24.365
 const ORIGIN_LON = 88.6025
@@ -14,26 +82,17 @@ const MAP_BOUNDS = {
   maxLon: 88.615,
 }
 
-const ROAD_STYLES = {
-  motorway: { width: 12 },
-  trunk: { width: 10 },
-  primary: { width: 8 },
-  secondary: { width: 7 },
-  tertiary: { width: 6 },
-  unclassified: { width: 4 },
-  residential: { width: 4 },
-  living_street: { width: 3 },
-  service: { width: 3 },
-  track: { width: 2 },
-  path: { width: 1.5 },
-  steps: { width: 1.5 },
-}
-
-function getRoadStyle(type) {
-  if (ROAD_STYLES[type]) return ROAD_STYLES[type]
-  if (type.endsWith('_link')) return { width: 5 }
-  return { width: 2 }
-}
+const KEY_CODES = new Set([
+  'KeyW',
+  'KeyA',
+  'KeyS',
+  'KeyD',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Space',
+])
 
 function toWorldPosition(point) {
   return {
@@ -130,7 +189,7 @@ function addWater(scene, elements, clipPlanes) {
 
   const geometry = new THREE.ShapeGeometry(shapes)
   geometry.rotateX(-Math.PI / 2)
-  geometry.translate(0, 0.2, 0)
+  geometry.translate(0, 0.04, 0)
   const material = new THREE.MeshBasicMaterial({
     color: 0x4b9fc5,
     side: THREE.DoubleSide,
@@ -149,106 +208,6 @@ function isWaterPolygon(tags) {
   )
 }
 
-function addRoads(scene, elements) {
-  const roadVertices = new Map()
-
-  for (const way of elements) {
-    const points = way.geometry
-    if (!way.tags?.highway || !Array.isArray(points) || points.length < 2) continue
-
-    const type = way.tags.highway
-    const style = getRoadStyle(type)
-    const vertices = roadVertices.get(type) ?? []
-
-    for (let index = 1; index < points.length; index += 1) {
-      const start = toWorldPosition(points[index - 1])
-      const end = toWorldPosition(points[index])
-      const dx = end.x - start.x
-      const dz = end.z - start.z
-      const length = Math.hypot(dx, dz)
-      if (!Number.isFinite(length) || length === 0) continue
-
-      const halfWidth = style.width / 2
-      const offsetX = (-dz / length) * halfWidth
-      const offsetZ = (dx / length) * halfWidth
-      const startLeft = [start.x + offsetX, 0.4, start.z + offsetZ]
-      const startRight = [start.x - offsetX, 0.4, start.z - offsetZ]
-      const endLeft = [end.x + offsetX, 0.4, end.z + offsetZ]
-      const endRight = [end.x - offsetX, 0.4, end.z - offsetZ]
-
-      vertices.push(...startLeft, ...startRight, ...endLeft)
-      vertices.push(...endLeft, ...startRight, ...endRight)
-    }
-
-    roadVertices.set(type, vertices)
-  }
-
-  for (const positions of roadVertices.values()) {
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute(positions, 3),
-    )
-    geometry.computeBoundingSphere()
-
-    const material = new THREE.MeshBasicMaterial({
-      color: 0x45484a,
-      side: THREE.DoubleSide,
-    })
-    scene.add(new THREE.Mesh(geometry, material))
-  }
-}
-
-function addBuildings(scene, elements) {
-  const geometriesByHeight = new Map()
-
-  for (const way of elements) {
-    if (!way.tags?.building || way.tags.building === 'no') continue
-    if (!Array.isArray(way.geometry) || way.geometry.length < 4) continue
-
-    const ring = way.geometry.map(toWorldPosition)
-    if (ring.length > 2) {
-      const first = ring[0]
-      const last = ring[ring.length - 1]
-      if (first.x === last.x && first.z === last.z) ring.pop()
-    }
-    if (ring.length < 3) continue
-
-    const levels = Number(way.tags['building:levels'])
-    const height = Number.isFinite(levels) && levels > 0 ? levels * 3 : 6
-    const shape = new THREE.Shape()
-    shape.moveTo(ring[0].x, -ring[0].z)
-
-    for (let index = 1; index < ring.length; index += 1) {
-      shape.lineTo(ring[index].x, -ring[index].z)
-    }
-    shape.closePath()
-
-    const geometry = new THREE.ExtrudeGeometry(shape, {
-      depth: height,
-      bevelEnabled: false,
-    })
-    geometry.rotateX(-Math.PI / 2)
-    geometry.translate(0, 0.01, 0)
-
-    const geometries = geometriesByHeight.get(height) ?? []
-    geometries.push(geometry)
-    geometriesByHeight.set(height, geometries)
-  }
-
-  for (const geometries of geometriesByHeight.values()) {
-    const mergedGeometry = mergeGeometries(geometries, false)
-    if (!mergedGeometry) {
-      throw new Error('Unable to merge building geometries')
-    }
-
-    for (const geometry of geometries) geometry.dispose()
-
-    const material = new THREE.MeshLambertMaterial({ color: 0xd8c8ad })
-    scene.add(new THREE.Mesh(mergedGeometry, material))
-  }
-}
-
 export async function initMap(container) {
   const response = await fetch('/map.json')
   if (!response.ok) {
@@ -261,7 +220,10 @@ export async function initMap(container) {
   }
 
   const scene = new THREE.Scene()
-  scene.background = new THREE.Color(0x78866e)
+  const horizonColor = new THREE.Color(0xb9c7c5)
+  scene.background = horizonColor
+  scene.fog = new THREE.Fog(horizonColor, 210, 1350)
+  const sky = createSkyDome(scene)
 
   const topLeft = toWorldPosition({ lat: MAP_BOUNDS.maxLat, lon: MAP_BOUNDS.minLon })
   const bottomRight = toWorldPosition({ lat: MAP_BOUNDS.minLat, lon: MAP_BOUNDS.maxLon })
@@ -278,16 +240,12 @@ export async function initMap(container) {
     new THREE.Plane(new THREE.Vector3(0, 0, -1), mapBounds.maxZ),
   ]
 
-  addRoads(scene, data.elements)
-  addBuildings(scene, data.elements)
-  addWater(scene, data.elements, clipPlanes)
-
   const ground = new THREE.Mesh(
     new THREE.PlaneGeometry(
       mapBounds.maxX - mapBounds.minX,
       mapBounds.maxZ - mapBounds.minZ,
     ),
-    new THREE.MeshBasicMaterial({ color: 0x78866e }),
+    new THREE.MeshStandardMaterial({ color: 0x89917b, roughness: 1 }),
   )
   ground.rotation.x = -Math.PI / 2
   ground.position.set(
@@ -295,17 +253,32 @@ export async function initMap(container) {
     0,
     (mapBounds.minZ + mapBounds.maxZ) / 2,
   )
+  ground.receiveShadow = true
   scene.add(ground)
-  scene.add(new THREE.AmbientLight(0xffffff, 1.2))
-  scene.add(new THREE.HemisphereLight(0xeaf0ff, 0x62705b, 0.8))
+  const scenery = createScenery(scene, data.elements, toWorldPosition)
+  addWater(scene, data.elements, clipPlanes)
+  scene.add(new THREE.AmbientLight(0xffffff, 0.48))
+  scene.add(new THREE.HemisphereLight(0xeaf3ff, 0x626b51, 0.9))
 
-  const sunlight = new THREE.DirectionalLight(0xfff1d8, 1.5)
-  sunlight.position.set(-500, 1000, 500)
-  scene.add(sunlight)
+  const sunlight = new THREE.DirectionalLight(0xffe6c6, 2.1)
+  sunlight.castShadow = true
+  sunlight.shadow.mapSize.set(1024, 1024)
+  sunlight.shadow.camera.left = -72
+  sunlight.shadow.camera.right = 72
+  sunlight.shadow.camera.top = 72
+  sunlight.shadow.camera.bottom = -72
+  sunlight.shadow.camera.near = 1
+  sunlight.shadow.camera.far = 220
+  sunlight.shadow.camera.updateProjectionMatrix()
+  sunlight.shadow.bias = -0.00018
+  sunlight.shadow.normalBias = 0.035
+  sunlight.shadow.radius = 4
+  sunlight.shadow.autoUpdate = false
+  scene.add(sunlight, sunlight.target)
 
-  const startTarget = toWorldPosition({ lat: 24.366, lon: 88.601 })
+  const vehicle = createVehicle(scene, toWorldPosition)
+  const speedDisplay = document.querySelector('#speed strong')
   const camera = new THREE.PerspectiveCamera(45, 1, 1, 10000)
-  camera.position.set(startTarget.x, 400, startTarget.z + 200)
   const renderer = new THREE.WebGLRenderer({
     antialias: true,
     logarithmicDepthBuffer: true,
@@ -313,19 +286,39 @@ export async function initMap(container) {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
   renderer.localClippingEnabled = true
   renderer.outputColorSpace = THREE.SRGBColorSpace
+  renderer.toneMapping = THREE.ACESFilmicToneMapping
+  renderer.toneMappingExposure = 1.05
+  renderer.shadowMap.enabled = true
+  renderer.shadowMap.type = THREE.VSMShadowMap
+  renderer.shadowMap.autoUpdate = false
   container.append(renderer.domElement)
 
+  const composer = new EffectComposer(renderer)
+  composer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5))
+  for (const target of [composer.renderTarget1, composer.renderTarget2]) {
+    target.depthTexture = new THREE.DepthTexture()
+    target.depthTexture.type = THREE.UnsignedIntType
+    target.depthTexture.format = THREE.DepthFormat
+    target.depthTexture.minFilter = THREE.NearestFilter
+    target.depthTexture.magFilter = THREE.NearestFilter
+  }
+  composer.addPass(new RenderPass(scene, camera))
+  const ambientOcclusionPass = new ShaderPass(AMBIENT_OCCLUSION_SHADER)
+  ambientOcclusionPass.material.toneMapped = false
+  composer.addPass(ambientOcclusionPass)
+  composer.addPass(new OutputPass())
+
   const controls = new OrbitControls(camera, renderer.domElement)
-  controls.target.set(startTarget.x, 0, startTarget.z)
   controls.enableDamping = true
-  controls.maxPolarAngle = Math.PI / 2 - 0.02
+  controls.maxPolarAngle = Math.PI / 2
   controls.screenSpacePanning = false
   controls.zoomToCursor = true
-  controls.saveState()
-
-  function resetView() {
-    controls.reset()
-  }
+  let followMode = true
+  controls.enabled = false
+  let previousFrame = performance.now()
+  const cameraTarget = new THREE.Vector3()
+  const cameraOffset = new THREE.Vector3()
+  scenery.updateNear(vehicle.model.position, true)
 
   function handleKeyDown(event) {
     const target = event.target
@@ -336,40 +329,55 @@ export async function initMap(container) {
       return
     }
 
+    if (event.repeat && (event.code === 'KeyC' || event.code === 'KeyR')) return
+
     if (event.code === 'KeyR') {
       event.preventDefault()
-      resetView()
+      vehicle.reset()
       return
     }
 
-    let moveX = 0
-    let moveZ = 0
-    if (event.code === 'KeyW' || event.code === 'ArrowUp') moveZ -= 1
-    if (event.code === 'KeyS' || event.code === 'ArrowDown') moveZ += 1
-    if (event.code === 'KeyA' || event.code === 'ArrowLeft') moveX -= 1
-    if (event.code === 'KeyD' || event.code === 'ArrowRight') moveX += 1
-    if (moveX === 0 && moveZ === 0) return
+    if (event.code === 'KeyC') {
+      event.preventDefault()
+      followMode = !followMode
+      controls.enabled = !followMode
+      scene.fog.near = followMode ? 210 : 2000
+      scene.fog.far = followMode ? 1350 : 7000
+      if (!followMode) {
+        for (const code of KEY_CODES) vehicle.setKey(code, false)
+        controls.target.copy(vehicle.model.position)
+        camera.position.set(
+          vehicle.model.position.x,
+          vehicle.model.position.y + 2500,
+          vehicle.model.position.z,
+        )
+        controls.update()
+      }
+      return
+    }
 
-    event.preventDefault()
-    const step = Math.max(5, camera.position.distanceTo(controls.target) * 0.05)
-    const length = Math.hypot(moveX, moveZ)
-    const movement = new THREE.Vector3(
-      (moveX / length) * step,
-      0,
-      (moveZ / length) * step,
-    )
-    camera.position.add(movement)
-    controls.target.add(movement)
-    controls.update()
+    if (KEY_CODES.has(event.code)) {
+      event.preventDefault()
+      if (followMode) vehicle.setKey(event.code, true)
+    }
+  }
+
+  function handleKeyUp(event) {
+    vehicle.setKey(event.code, false)
   }
 
   window.addEventListener('keydown', handleKeyDown)
+  window.addEventListener('keyup', handleKeyUp)
+  window.addEventListener('blur', () => {
+    for (const code of KEY_CODES) vehicle.setKey(code, false)
+  })
 
   function resize() {
     const aspect = container.clientWidth / container.clientHeight
     camera.aspect = aspect
     camera.updateProjectionMatrix()
     renderer.setSize(container.clientWidth, container.clientHeight)
+    composer.setSize(container.clientWidth, container.clientHeight)
     controls.update()
   }
 
@@ -378,7 +386,82 @@ export async function initMap(container) {
   resize()
 
   renderer.setAnimationLoop(() => {
-    controls.update()
-    renderer.render(scene, camera)
+    const now = performance.now()
+    const delta = Math.min((now - previousFrame) / 1000, 0.05)
+    previousFrame = now
+    if (followMode) {
+      vehicle.update(
+        delta,
+        vehicle.getControls(),
+        scenery.buildingCollisionIndex.blocks,
+      )
+      const car = vehicle.model
+      scenery.updateNear(car.position)
+      sky.position.copy(car.position)
+      const shadowTexel = 144 / 1024
+      const shadowX = Math.round(car.position.x / shadowTexel) * shadowTexel
+      const shadowZ = Math.round(car.position.z / shadowTexel) * shadowTexel
+      sunlight.position.set(shadowX - 55, car.position.y + 105, shadowZ + 65)
+      sunlight.target.position.set(shadowX, car.position.y, shadowZ)
+      sunlight.target.updateMatrixWorld()
+      sunlight.shadow.needsUpdate = true
+      renderer.shadowMap.needsUpdate = true
+      cameraOffset.set(
+        Math.sin(car.rotation.y) * 9,
+        4.5,
+        Math.cos(car.rotation.y) * 9,
+      )
+      camera.position.lerp(
+        cameraTarget.copy(car.position).add(cameraOffset),
+        1 - Math.exp(-5 * delta),
+      )
+      cameraTarget.set(
+        car.position.x - Math.sin(car.rotation.y) * 2,
+        car.position.y + 1,
+        car.position.z - Math.cos(car.rotation.y) * 2,
+      )
+      camera.lookAt(cameraTarget)
+    } else {
+      controls.update()
+    }
+    speedDisplay.textContent = String(vehicle.speedKmh)
+    ambientOcclusionPass.uniforms.tDepth.value =
+      composer.readBuffer.depthTexture
+    ambientOcclusionPass.uniforms.resolution.value.set(
+      composer.readBuffer.width,
+      composer.readBuffer.height,
+    )
+    ambientOcclusionPass.uniforms.cameraNear.value = camera.near
+    ambientOcclusionPass.uniforms.cameraFar.value = camera.far
+    composer.render()
   })
+}
+
+function createSkyDome(scene) {
+  const radius = 5000
+  const geometry = new THREE.SphereGeometry(radius, 48, 32)
+  const positions = geometry.getAttribute('position')
+  const colors = []
+  const horizon = new THREE.Color(0xd0d5cf)
+  const zenith = new THREE.Color(0x75a4c8)
+  const color = new THREE.Color()
+
+  for (let index = 0; index < positions.count; index += 1) {
+    const height = THREE.MathUtils.clamp(positions.getY(index) / radius, 0, 1)
+    color.copy(horizon).lerp(zenith, Math.pow(height, 0.55))
+    colors.push(color.r, color.g, color.b)
+  }
+
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+  const material = new THREE.MeshBasicMaterial({
+    side: THREE.BackSide,
+    vertexColors: true,
+    depthWrite: false,
+    fog: false,
+  })
+  const sky = new THREE.Mesh(geometry, material)
+  sky.renderOrder = -1
+  sky.frustumCulled = false
+  scene.add(sky)
+  return sky
 }
