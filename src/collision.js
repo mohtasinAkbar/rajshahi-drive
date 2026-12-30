@@ -94,6 +94,96 @@ function segmentsProperlyIntersect(a, b, c, d) {
   )
 }
 
+function segmentsIntersect(a, b, c, d) {
+  return (
+    segmentsProperlyIntersect(a, b, c, d) ||
+    isPointOnSegment(a, c, d) ||
+    isPointOnSegment(b, c, d) ||
+    isPointOnSegment(c, a, b) ||
+    isPointOnSegment(d, a, b)
+  )
+}
+
+function pointInPolygonOrOnBoundary(point, ring) {
+  return (
+    ring.some((end, index) =>
+      isPointOnSegment(point, ring[(index + ring.length - 1) % ring.length], end),
+    ) || isPointInsidePolygon(point, ring)
+  )
+}
+
+export function polygonsIntersect(first, second) {
+  if (first.length < 3 || second.length < 3) return false
+  if (
+    first.some((point) => pointInPolygonOrOnBoundary(point, second)) ||
+    second.some((point) => pointInPolygonOrOnBoundary(point, first))
+  ) {
+    return true
+  }
+
+  for (let firstIndex = 0; firstIndex < first.length; firstIndex += 1) {
+    const firstStart = first[firstIndex]
+    const firstEnd = first[(firstIndex + 1) % first.length]
+    for (let secondIndex = 0; secondIndex < second.length; secondIndex += 1) {
+      if (
+        segmentsIntersect(
+          firstStart,
+          firstEnd,
+          second[secondIndex],
+          second[(secondIndex + 1) % second.length],
+        )
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function distancePointToSegment(point, start, end) {
+  const dx = end.x - start.x
+  const dz = end.z - start.z
+  const lengthSquared = dx * dx + dz * dz
+  if (lengthSquared <= EPSILON) {
+    return Math.hypot(point.x - start.x, point.z - start.z)
+  }
+  const ratio = Math.max(
+    0,
+    Math.min(
+      1,
+      ((point.x - start.x) * dx + (point.z - start.z) * dz) /
+        lengthSquared,
+    ),
+  )
+  return Math.hypot(
+    point.x - (start.x + dx * ratio),
+    point.z - (start.z + dz * ratio),
+  )
+}
+
+export function distanceSegmentToPolygon(start, end, ring) {
+  if (
+    pointInPolygonOrOnBoundary(start, ring) ||
+    pointInPolygonOrOnBoundary(end, ring)
+  ) {
+    return 0
+  }
+  let minimum = Infinity
+  for (let index = 0; index < ring.length; index += 1) {
+    const edgeStart = ring[index]
+    const edgeEnd = ring[(index + 1) % ring.length]
+    if (segmentsIntersect(start, end, edgeStart, edgeEnd)) return 0
+    minimum = Math.min(
+      minimum,
+      distancePointToSegment(start, edgeStart, edgeEnd),
+      distancePointToSegment(end, edgeStart, edgeEnd),
+      distancePointToSegment(edgeStart, start, end),
+      distancePointToSegment(edgeEnd, start, end),
+    )
+  }
+  return minimum
+}
+
 function rectangleCorners(center, cosine, sine) {
   return [
     [-CAR_HALF_WIDTH, -CAR_HALF_LENGTH],
@@ -131,17 +221,17 @@ function intersectsRectangle(ring, rectangle, center, cosine, sine) {
   return false
 }
 
-export function createBuildingCollisionIndex(polygons) {
+export function createPolygonSpatialIndex(polygons, cellSize = GRID_CELL_SIZE) {
   const cells = new Map()
   const buildings = polygons
     .filter((ring) => ring.length >= 3)
     .map((ring) => ({ ring, bounds: getBounds(ring) }))
 
   for (const building of buildings) {
-    const minCellX = Math.floor(building.bounds.minX / GRID_CELL_SIZE)
-    const maxCellX = Math.floor(building.bounds.maxX / GRID_CELL_SIZE)
-    const minCellZ = Math.floor(building.bounds.minZ / GRID_CELL_SIZE)
-    const maxCellZ = Math.floor(building.bounds.maxZ / GRID_CELL_SIZE)
+    const minCellX = Math.floor(building.bounds.minX / cellSize)
+    const maxCellX = Math.floor(building.bounds.maxX / cellSize)
+    const minCellZ = Math.floor(building.bounds.minZ / cellSize)
+    const maxCellZ = Math.floor(building.bounds.maxZ / cellSize)
 
     for (let x = minCellX; x <= maxCellX; x += 1) {
       for (let z = minCellZ; z <= maxCellZ; z += 1) {
@@ -153,12 +243,12 @@ export function createBuildingCollisionIndex(polygons) {
     }
   }
 
-  function getNearby(bounds) {
+  function queryBounds(bounds) {
     const candidates = new Set()
-    const minCellX = Math.floor(bounds.minX / GRID_CELL_SIZE)
-    const maxCellX = Math.floor(bounds.maxX / GRID_CELL_SIZE)
-    const minCellZ = Math.floor(bounds.minZ / GRID_CELL_SIZE)
-    const maxCellZ = Math.floor(bounds.maxZ / GRID_CELL_SIZE)
+    const minCellX = Math.floor(bounds.minX / cellSize)
+    const maxCellX = Math.floor(bounds.maxX / cellSize)
+    const minCellZ = Math.floor(bounds.minZ / cellSize)
+    const maxCellZ = Math.floor(bounds.maxZ / cellSize)
 
     for (let x = minCellX; x <= maxCellX; x += 1) {
       for (let z = minCellZ; z <= maxCellZ; z += 1) {
@@ -168,8 +258,31 @@ export function createBuildingCollisionIndex(polygons) {
       }
     }
 
-    return candidates
+    return [...candidates].filter(
+      (candidate) =>
+        candidate.bounds.maxX >= bounds.minX &&
+        candidate.bounds.minX <= bounds.maxX &&
+        candidate.bounds.maxZ >= bounds.minZ &&
+        candidate.bounds.minZ <= bounds.maxZ,
+    )
   }
+
+  function intersectingPolygons(ring) {
+    const bounds = getBounds(ring)
+    return queryBounds(bounds).filter((candidate) =>
+      polygonsIntersect(candidate.ring, ring),
+    )
+  }
+
+  function intersectsPolygon(ring) {
+    return intersectingPolygons(ring).length > 0
+  }
+
+  return { buildings, queryBounds, intersectingPolygons, intersectsPolygon }
+}
+
+export function createBuildingCollisionIndex(polygons) {
+  const index = createPolygonSpatialIndex(polygons)
 
   function blocks(position, heading) {
     const cosine = Math.cos(heading)
@@ -177,16 +290,7 @@ export function createBuildingCollisionIndex(polygons) {
     const rectangle = rectangleCorners(position, cosine, sine)
     const bounds = getBounds(rectangle)
 
-    for (const building of getNearby(bounds)) {
-      if (
-        building.bounds.maxX < bounds.minX ||
-        building.bounds.minX > bounds.maxX ||
-        building.bounds.maxZ < bounds.minZ ||
-        building.bounds.minZ > bounds.maxZ
-      ) {
-        continue
-      }
-
+    for (const building of index.queryBounds(bounds)) {
       if (intersectsRectangle(building.ring, rectangle, position, cosine, sine)) {
         return true
       }
@@ -195,5 +299,23 @@ export function createBuildingCollisionIndex(polygons) {
     return false
   }
 
-  return { blocks }
+  function blocksSegment(start, end, clearance = 0.4) {
+    const bounds = {
+      minX: Math.min(start.x, end.x) - clearance,
+      maxX: Math.max(start.x, end.x) + clearance,
+      minZ: Math.min(start.z, end.z) - clearance,
+      maxZ: Math.max(start.z, end.z) + clearance,
+    }
+
+    return index.queryBounds(bounds).some(
+      (building) =>
+        distanceSegmentToPolygon(start, end, building.ring) <= clearance,
+    )
+  }
+
+  return {
+    blocks,
+    blocksSegment,
+    intersectsPolygon: index.intersectsPolygon,
+  }
 }

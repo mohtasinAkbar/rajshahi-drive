@@ -45,6 +45,7 @@ body,
   color: #f7f4ed;
   box-shadow: 0 4px 18px rgb(0 0 0 / 22%);
   pointer-events: none;
+  z-index: 3;
 }
 
 #speed {
@@ -70,6 +71,11 @@ body,
   color: #d3d5ce;
 }
 
+#camera-name {
+  color: #fff;
+  font-weight: 600;
+}
+
 #driving-hud kbd {
   display: inline-block;
   min-width: 20px;
@@ -79,6 +85,46 @@ body,
   color: #fff;
   font: inherit;
   text-align: center;
+}
+
+#minimap-panel {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
+  width: 238px;
+  padding: 8px;
+  border: 1px solid rgb(255 255 255 / 28%);
+  border-radius: 8px;
+  background: rgb(25 29 28 / 90%);
+  box-shadow: 0 4px 18px rgb(0 0 0 / 22%);
+  color: #f7f4ed;
+  pointer-events: none;
+}
+
+#minimap-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 0 1px 6px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+
+#minimap-heading span {
+  color: #d3d5ce;
+  font-size: 9px;
+}
+
+#minimap {
+  display: block;
+  width: 220px;
+  height: 146px;
+  border: 1px solid rgb(255 255 255 / 20%);
+  border-radius: 4px;
+  cursor: crosshair;
+  pointer-events: auto;
+  touch-action: none;
 }
 
 #attribution {
@@ -92,6 +138,15 @@ body,
   font-size: 12px;
   line-height: 1.4;
   pointer-events: none;
+}
+
+@media (max-width: 640px) {
+  #minimap-panel {
+    top: 154px;
+    right: 12px;
+    transform: scale(0.9);
+    transform-origin: top right;
+  }
 }
 
 .map-error {

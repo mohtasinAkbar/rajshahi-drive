@@ -371,7 +371,7 @@ function addWheelSpoke(parent, x, angle, material) {
   parent.add(spoke)
 }
 
-export function createVehicle(scene, toWorldPosition) {
+export function createVehicle(scene, toWorldPosition, roadSurfaceY = 0) {
   const { car: model, wheelAssemblies, frontWheels } = createCarModel()
   scene.add(model)
 
@@ -384,7 +384,7 @@ export function createVehicle(scene, toWorldPosition) {
     const leftLaneOffset = 0.35
     model.position.set(
       start.x - Math.cos(START_HEADING) * leftLaneOffset,
-      0,
+      roadSurfaceY,
       start.z + Math.sin(START_HEADING) * leftLaneOffset,
     )
     speed = 0

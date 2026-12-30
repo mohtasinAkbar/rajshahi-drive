@@ -1,22 +1,13 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { createBuildingCollisionIndex } from './collision.js'
+import {
+  addRoads,
+  buildRoadGeometry,
+  getRoadWidth,
+  MAIN_ROADS,
+} from './road-geometry.js'
 
-const ROAD_STYLES = {
-  motorway: { width: 12, layer: 6, color: 0x303638 },
-  trunk: { width: 10, layer: 5, color: 0x343a3c },
-  primary: { width: 8, layer: 4, color: 0x373d3f },
-  secondary: { width: 7, layer: 3, color: 0x3b4142 },
-  tertiary: { width: 6, layer: 2, color: 0x3e4444 },
-  unclassified: { width: 4, layer: 1, color: 0x424745 },
-  residential: { width: 4, layer: 1, color: 0x424745 },
-  living_street: { width: 3, layer: 1, color: 0x454946 },
-  service: { width: 3, layer: 1, color: 0x454946 },
-  track: { width: 2, layer: 0, color: 0x4a4b43 },
-  path: { width: 1.5, layer: 0, color: 0x4a4b43 },
-  steps: { width: 1.5, layer: 0, color: 0x4a4b43 },
-}
-const MAIN_ROADS = new Set(['motorway', 'trunk', 'primary', 'secondary'])
 const INSTANCE_CELL_SIZE = 128
 const INSTANCE_VISIBLE_RADIUS = 255
 
@@ -24,16 +15,6 @@ const BUILDING_COLORS = [
   0xcdbda8, 0xd8cdbc, 0xc6b49b, 0xd1c4b1,
   0xc7c8bd, 0xc8d0ca, 0xd4bda9, 0xbfb5a7,
 ]
-
-function getRoadStyle(type) {
-  if (ROAD_STYLES[type]) return ROAD_STYLES[type]
-  if (type.endsWith('_link')) return { width: 5, layer: 2, color: 0x393f40 }
-  return { width: 2, layer: 0, color: 0x4a4b43 }
-}
-
-function isOneWay(tags) {
-  return tags.oneway === 'yes' || tags.oneway === '1' || tags.oneway === '-1'
-}
 
 function cleanPolyline(points) {
   const clean = []
@@ -46,70 +27,14 @@ function cleanPolyline(points) {
   return clean
 }
 
-function getUnitNormal(start, end) {
-  const dx = end.x - start.x
-  const dz = end.z - start.z
-  const length = Math.hypot(dx, dz)
-  return length > 0 ? { x: -dz / length, z: dx / length } : { x: 0, z: 0 }
-}
-
-function appendRibbon(vertices, points, halfWidth, y, centerOffset = 0) {
-  if (points.length < 2) return
-
-  const segmentNormals = []
-  for (let index = 0; index < points.length - 1; index += 1) {
-    segmentNormals.push(getUnitNormal(points[index], points[index + 1]))
-  }
-
-  const left = []
-  const right = []
-  for (let index = 0; index < points.length; index += 1) {
-    const previousNormal = segmentNormals[Math.max(0, index - 1)]
-    const nextNormal = segmentNormals[Math.min(index, segmentNormals.length - 1)]
-    let miterX = previousNormal.x + nextNormal.x
-    let miterZ = previousNormal.z + nextNormal.z
-    const miterLength = Math.hypot(miterX, miterZ)
-
-    if (miterLength < 0.001) {
-      miterX = nextNormal.x
-      miterZ = nextNormal.z
-    } else {
-      miterX /= miterLength
-      miterZ /= miterLength
-    }
-
-    const denominator = Math.max(
-      0.35,
-      Math.abs(miterX * nextNormal.x + miterZ * nextNormal.z),
-    )
-    const miterLimit = Math.max(halfWidth + Math.abs(centerOffset), 1) * 2
-    const point = points[index]
-    const leftOffset = Math.min(
-      miterLimit,
-      Math.abs(centerOffset + halfWidth) / denominator,
-    ) * Math.sign(centerOffset + halfWidth)
-    const rightOffset = Math.min(
-      miterLimit,
-      Math.abs(centerOffset - halfWidth) / denominator,
-    ) * Math.sign(centerOffset - halfWidth)
-
-    left.push([point.x + miterX * leftOffset, y, point.z + miterZ * leftOffset])
-    right.push([point.x + miterX * rightOffset, y, point.z + miterZ * rightOffset])
-  }
-
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const leftStart = left[index]
-    const rightStart = right[index]
-    const leftEnd = left[index + 1]
-    const rightEnd = right[index + 1]
-    vertices.push(...leftStart, ...leftEnd, ...rightStart)
-    vertices.push(...leftEnd, ...rightEnd, ...rightStart)
-  }
-}
-
-function makeSurfaceTexture(seed, base, amplitude) {
+function makeSurfaceTexture(
+  seed,
+  base,
+  amplitude,
+  noiseSize = 32,
+  grainAmplitude = 5,
+) {
   const size = 256
-  const noiseSize = 32
   const noise = new Float32Array(noiseSize * noiseSize)
   const randomAt = (x, y) => {
     let value =
@@ -146,7 +71,7 @@ function makeSurfaceTexture(seed, base, amplitude) {
         noise[y1 * noiseSize + x0] * (1 - smoothX) +
         noise[y1 * noiseSize + x1] * smoothX
       const coarse = top * (1 - smoothY) + bottom * smoothY
-      const grain = (randomAt(x, y) - 0.5) * 5
+      const grain = (randomAt(x, y) - 0.5) * grainAmplitude
       const value = THREE.MathUtils.clamp(
         Math.round(base + (coarse - 0.5) * amplitude + grain),
         0,
@@ -177,259 +102,17 @@ function makeSurfaceTexture(seed, base, amplitude) {
   return texture
 }
 
-function pointAtDistance(points, distance) {
-  let remaining = distance
-  for (let index = 1; index < points.length; index += 1) {
-    const start = points[index - 1]
-    const end = points[index]
-    const length = Math.hypot(end.x - start.x, end.z - start.z)
-    if (remaining <= length) {
-      const ratio = length === 0 ? 0 : remaining / length
-      return {
-        x: start.x + (end.x - start.x) * ratio,
-        z: start.z + (end.z - start.z) * ratio,
-      }
-    }
-    remaining -= length
-  }
-  return points[points.length - 1]
-}
-
-function appendCenterDashes(vertices, points, y) {
-  let totalLength = 0
-  for (let index = 1; index < points.length; index += 1) {
-    totalLength += Math.hypot(
-      points[index].x - points[index - 1].x,
-      points[index].z - points[index - 1].z,
-    )
-  }
-
-  for (let start = 1.5; start < totalLength; start += 8) {
-    const dashEnd = Math.min(start + 3.5, totalLength)
-    const dash = cleanPolyline([
-      pointAtDistance(points, start),
-      pointAtDistance(points, dashEnd),
-    ])
-    appendRibbon(vertices, dash, 0.07, y)
-  }
-}
-
-function createPositionGeometry(positions, uvScale = 0.34) {
-  if (positions.length === 0) return null
-  const geometry = new THREE.BufferGeometry()
-  geometry.setAttribute(
-    'position',
-    new THREE.Float32BufferAttribute(positions, 3),
+function makeLinearSurfaceTexture(seed, base, amplitude, noiseSize, grain) {
+  const texture = makeSurfaceTexture(
+    seed,
+    base,
+    amplitude,
+    noiseSize,
+    grain,
   )
-  const uvs = []
-  for (let index = 0; index < positions.length; index += 3) {
-    uvs.push(positions[index] * uvScale, positions[index + 2] * uvScale)
-  }
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
-  geometry.computeVertexNormals()
-  geometry.computeBoundingSphere()
-  return geometry
-}
-
-function addRoads(scene, elements, toWorldPosition, asphaltTexture, asphaltBump) {
-  const roadVertices = new Map()
-  const sidewalkVertices = []
-  const curbVertices = []
-  const markingVertices = []
-  const edgeVertices = []
-  const medianVertices = []
-  const intersections = new Map()
-
-  for (const way of elements) {
-    if (!way.tags?.highway || !Array.isArray(way.geometry)) continue
-    const points = cleanPolyline(way.geometry.map(toWorldPosition))
-    if (points.length < 2) continue
-
-    const type = way.tags.highway
-    const style = getRoadStyle(type)
-    const roadY = 0.12 + style.layer * 0.002
-    const roadPositions = roadVertices.get(type) ?? []
-    appendRibbon(roadPositions, points, style.width / 2, roadY)
-    roadVertices.set(type, roadPositions)
-
-    for (let index = 0; index < points.length; index += 1) {
-      const point = points[index]
-      const before = points[Math.max(0, index - 1)]
-      const after = points[Math.min(points.length - 1, index + 1)]
-      const directionX = after.x - before.x
-      const directionZ = after.z - before.z
-      const length = Math.hypot(directionX, directionZ)
-      if (length === 0) continue
-      const key = `${Math.round(point.x * 2)},${Math.round(point.z * 2)}`
-      const entries = intersections.get(key) ?? []
-      const wayId = way.id ?? way
-      if (!entries.some((entry) => entry.wayId === wayId)) {
-        entries.push({
-          point,
-          wayId,
-          type,
-          width: style.width,
-          directionX: directionX / length,
-          directionZ: directionZ / length,
-        })
-        intersections.set(key, entries)
-      }
-    }
-
-    if (MAIN_ROADS.has(type)) {
-      const sidewalkWidth = 1.7
-      for (const side of [-1, 1]) {
-        appendRibbon(
-          sidewalkVertices,
-          points,
-          sidewalkWidth / 2,
-          0.235,
-          side * (style.width / 2 + sidewalkWidth / 2),
-        )
-        appendRibbon(
-          curbVertices,
-          points,
-          0.08,
-          0.285,
-          side * (style.width / 2 + 0.08),
-        )
-        appendRibbon(
-          edgeVertices,
-          points,
-          0.035,
-          roadY + 0.022,
-          side * (style.width / 2 - 0.18),
-        )
-      }
-
-      if (!isOneWay(way.tags)) {
-        appendCenterDashes(markingVertices, points, roadY + 0.025)
-      }
-
-      const lanes = Number.parseInt(way.tags.lanes, 10)
-      if (
-        style.width >= 10 &&
-        (lanes >= 4 ||
-          way.tags.dual_carriageway === 'yes' ||
-          way.tags.divided === 'yes')
-      ) {
-        appendRibbon(medianVertices, points, 0.46, 0.28)
-      }
-    }
-  }
-
-  for (const entries of intersections.values()) {
-    if (entries.length < 2) continue
-    for (const mainRoad of entries.filter((entry) => MAIN_ROADS.has(entry.type))) {
-      const hasCrossingRoad = entries.some(
-        (entry) =>
-          entry.wayId !== mainRoad.wayId &&
-          Math.abs(
-            mainRoad.directionX * entry.directionX +
-              mainRoad.directionZ * entry.directionZ,
-          ) < 0.82,
-      )
-      if (!hasCrossingRoad) continue
-
-      const acrossX = -mainRoad.directionZ
-      const acrossZ = mainRoad.directionX
-      for (let stripe = -2; stripe <= 2; stripe += 1) {
-        const along = stripe * 0.62
-        const center = {
-          x: mainRoad.point.x + mainRoad.directionX * along,
-          z: mainRoad.point.z + mainRoad.directionZ * along,
-        }
-        appendRibbon(
-          markingVertices,
-          [
-            {
-              x: center.x - acrossX * (mainRoad.width / 2 - 0.22),
-              z: center.z - acrossZ * (mainRoad.width / 2 - 0.22),
-            },
-            {
-              x: center.x + acrossX * (mainRoad.width / 2 - 0.22),
-              z: center.z + acrossZ * (mainRoad.width / 2 - 0.22),
-            },
-          ],
-          0.15,
-          0.175,
-        )
-      }
-    }
-  }
-
-  for (const [type, positions] of roadVertices) {
-    const geometry = createPositionGeometry(positions)
-    if (!geometry) continue
-    const material = new THREE.MeshStandardMaterial({
-      color: getRoadStyle(type).color,
-      map: asphaltTexture,
-      bumpMap: asphaltBump,
-      bumpScale: 0.012,
-      roughness: 0.96,
-      metalness: 0,
-    })
-    const road = new THREE.Mesh(geometry, material)
-    road.receiveShadow = true
-    scene.add(road)
-  }
-
-  const sidewalks = createPositionGeometry(sidewalkVertices)
-  if (sidewalks) {
-    const sidewalk = new THREE.Mesh(
-      sidewalks,
-      new THREE.MeshStandardMaterial({ color: 0x85877f, roughness: 0.92 }),
-    )
-    sidewalk.receiveShadow = true
-    scene.add(sidewalk)
-  }
-
-  const curbs = createPositionGeometry(curbVertices)
-  if (curbs) {
-    const curb = new THREE.Mesh(
-      curbs,
-      new THREE.MeshStandardMaterial({ color: 0xb2ad9e, roughness: 0.88 }),
-    )
-    curb.receiveShadow = true
-    scene.add(curb)
-  }
-
-  const markings = createPositionGeometry(markingVertices)
-  if (markings) {
-    const centerLines = new THREE.Mesh(
-      markings,
-      new THREE.MeshStandardMaterial({
-        color: 0xe4d6aa,
-        roughness: 0.9,
-        side: THREE.DoubleSide,
-      }),
-    )
-    centerLines.receiveShadow = false
-    scene.add(centerLines)
-  }
-
-  const roadEdges = createPositionGeometry(edgeVertices)
-  if (roadEdges) {
-    const lines = new THREE.Mesh(
-      roadEdges,
-      new THREE.MeshStandardMaterial({
-        color: 0xc3bfae,
-        roughness: 0.88,
-        side: THREE.DoubleSide,
-      }),
-    )
-    scene.add(lines)
-  }
-
-  const medians = createPositionGeometry(medianVertices)
-  if (medians) {
-    const divider = new THREE.Mesh(
-      medians,
-      new THREE.MeshStandardMaterial({ color: 0x77796c, roughness: 0.92 }),
-    )
-    divider.receiveShadow = true
-    scene.add(divider)
-  }
+  texture.colorSpace = THREE.NoColorSpace
+  texture.needsUpdate = true
+  return texture
 }
 
 function hashString(value) {
@@ -949,16 +632,8 @@ function addBuildingDetails(scene, instances, ring, height, floors, seed, tags) 
   }
 }
 
-function addBuildings(
-  scene,
-  elements,
-  toWorldPosition,
-  instances,
-  plasterTexture,
-) {
-  const geometriesByCell = new Map()
-  const collisionPolygons = []
-
+function getBuildingFootprints(elements, toWorldPosition) {
+  const footprints = []
   for (const way of elements) {
     if (!way.tags?.building || way.tags.building === 'no') continue
     if (!Array.isArray(way.geometry) || way.geometry.length < 4) continue
@@ -970,6 +645,27 @@ function addBuildings(
       if (first.x === last.x && first.z === last.z) ring.pop()
     }
     if (ring.length < 3) continue
+    footprints.push({ id: String(way.id ?? footprints.length), way, ring })
+  }
+  return footprints
+}
+
+function addBuildings(
+  scene,
+  footprints,
+  instances,
+  plasterTexture,
+  roadAreaIndex,
+) {
+  const geometriesByCell = new Map()
+  const collisionPolygons = []
+  let skippedBuildings = 0
+
+  for (const { way, ring } of footprints) {
+    if (roadAreaIndex.intersectsPolygon(ring)) {
+      skippedBuildings += 1
+      continue
+    }
     collisionPolygons.push(ring)
 
     const seed = hashString(String(way.id ?? `${ring[0].x}:${ring[0].z}`))
@@ -1036,7 +732,10 @@ function addBuildings(
     scene.add(buildings)
   }
 
-  return createBuildingCollisionIndex(collisionPolygons)
+  return {
+    collisionIndex: createBuildingCollisionIndex(collisionPolygons),
+    skippedBuildings,
+  }
 }
 
 function samplePolyline(points, spacing) {
@@ -1074,11 +773,14 @@ function addRoadsideProps(
   elements,
   toWorldPosition,
   buildingCollisionIndex,
+  roadAreaIndex,
   instances,
 ) {
   const placements = new Map()
 
-  function isClear(position, heading) {
+  function isClear(position, heading, roadClearance = 1.25) {
+    if (roadAreaIndex.blocksPoint(position, roadClearance)) return false
+
     const cellX = Math.floor(position.x / 4)
     const cellZ = Math.floor(position.z / 4)
     for (let x = cellX - 1; x <= cellX + 1; x += 1) {
@@ -1113,7 +815,7 @@ function addRoadsideProps(
     const points = cleanPolyline(way.geometry.map(toWorldPosition))
     if (points.length < 2) continue
 
-    const style = getRoadStyle(type)
+    const { width } = getRoadWidth(way.tags, way.id)
     const mainRoad = MAIN_ROADS.has(type)
     const spacing = mainRoad ? 42 : 58
     const samples = samplePolyline(points, spacing)
@@ -1128,8 +830,8 @@ function addRoadsideProps(
 
       for (const side of [-1, 1]) {
         const offset = mainRoad
-          ? style.width / 2 + 3.1
-          : style.width / 2 + 2.5
+          ? width / 2 + 3.1
+          : width / 2 + 2.5
         const position = {
           x: sample.x + normalX * side * offset,
           y: 0,
@@ -1139,9 +841,9 @@ function addRoadsideProps(
         if (mainRoad) {
           if (index % 2 === 0) {
             const gratePosition = {
-              x: sample.x + normalX * side * (style.width / 2 + 0.2),
+              x: sample.x + normalX * side * (width / 2 + 0.2),
               y: 0.29,
-              z: sample.z + normalZ * side * (style.width / 2 + 0.2),
+              z: sample.z + normalZ * side * (width / 2 + 0.2),
             }
             instances.add(
               'drainGrate',
@@ -1171,9 +873,9 @@ function addRoadsideProps(
 
           if (index % 2 === 0) {
             const lampPosition = {
-              x: sample.x + normalX * side * (style.width / 2 + 7),
+              x: sample.x + normalX * side * (width / 2 + 7),
               y: 0,
-              z: sample.z + normalZ * side * (style.width / 2 + 7),
+              z: sample.z + normalZ * side * (width / 2 + 7),
             }
             if (isClear(lampPosition, roadHeading)) {
               const towardRoadX = -normalX * side
@@ -1288,9 +990,9 @@ function addRoadsideProps(
       const signSide = Number(way.id ?? 0) % 2 === 0 ? -1 : 1
       const roadHeading = Math.atan2(-sample.directionZ, sample.directionX)
       const position = {
-        x: sample.x + normalX * signSide * (style.width / 2 + 5),
+        x: sample.x + normalX * signSide * (width / 2 + 5),
         y: 0,
-        z: sample.z + normalZ * signSide * (style.width / 2 + 5),
+        z: sample.z + normalZ * signSide * (width / 2 + 5),
       }
 
       if (isClear(position, roadHeading)) {
@@ -1327,29 +1029,65 @@ function addRoadsideProps(
   }
 }
 
-export function createScenery(scene, elements, toWorldPosition) {
+export function createScenery(scene, elements, toWorldPosition, groundBounds) {
   const instances = createInstanceChunkBuilder(scene)
-  const asphaltTexture = makeSurfaceTexture(1147, 228, 15)
-  const asphaltBump = asphaltTexture.clone()
-  asphaltBump.colorSpace = THREE.NoColorSpace
-  asphaltBump.needsUpdate = true
+  const textures = {
+    asphaltColor: makeSurfaceTexture(1147, 238, 8, 64, 4),
+    asphaltBump: makeLinearSurfaceTexture(4113, 128, 8, 64, 4),
+    asphaltRoughness: makeLinearSurfaceTexture(5523, 236, 16, 32, 6),
+    concreteColor: makeSurfaceTexture(7727, 237, 9, 48, 4),
+    concreteBump: makeLinearSurfaceTexture(9743, 128, 12, 48, 4),
+    concreteRoughness: makeLinearSurfaceTexture(1051, 239, 11, 32, 4),
+    earthColor: makeSurfaceTexture(3379, 224, 18, 32, 8),
+    earthBump: makeLinearSurfaceTexture(6397, 128, 18, 48, 6),
+    earthRoughness: makeLinearSurfaceTexture(8123, 232, 18, 32, 7),
+  }
   const plasterTexture = makeSurfaceTexture(8893, 235, 12)
-  addRoads(scene, elements, toWorldPosition, asphaltTexture, asphaltBump)
-  const buildingCollisionIndex = addBuildings(
-    scene,
+  const buildingFootprints = getBuildingFootprints(elements, toWorldPosition)
+  const roadData = buildRoadGeometry(
     elements,
     toWorldPosition,
+    undefined,
+    buildingFootprints.map(({ ring }) => ring),
+  )
+  const buildings = addBuildings(
+    scene,
+    buildingFootprints,
     instances,
     plasterTexture,
+    roadData.roadAreaIndex,
+  )
+  const roadScene = addRoads(
+    scene,
+    roadData,
+    textures,
+    groundBounds,
+  )
+  const buildingOverlapsRemaining = Math.max(
+    0,
+    roadData.conflictReport.finalBuildingOverlaps -
+      buildings.skippedBuildings,
+  )
+  console.info(
+    `[road-clearance] initial building overlaps: ${roadData.conflictReport.initialBuildingOverlaps}; ` +
+      `narrowed roads: ${roadData.conflictReport.narrowedRoads} ` +
+      `(${roadData.conflictReport.narrowedRoadSegments} segments); ` +
+      `skipped buildings: ${buildings.skippedBuildings}; ` +
+      `remaining overlaps: ${buildingOverlapsRemaining}`,
   )
   addRoadsideProps(
     scene,
     elements,
     toWorldPosition,
-    buildingCollisionIndex,
+    buildings.collisionIndex,
+    roadData.roadAreaIndex,
     instances,
   )
   const updateNear = instances.finish()
 
-  return { buildingCollisionIndex, updateNear }
+  return {
+    buildingCollisionIndex: buildings.collisionIndex,
+    updateNear,
+    setRoadDebugVisible: roadScene.setDebugVisible,
+  }
 }
