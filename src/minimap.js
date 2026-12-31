@@ -322,6 +322,33 @@ export function createMinimap(canvas, modeLabel, elements, mapBounds, toWorldPos
       context.stroke()
     }
 
+    const trafficColors = {
+      autoRickshaw: '#e5c34c',
+      rickshaw: '#7cce9d',
+      motorcycle: '#82c7df',
+      car: '#d49b7a',
+      bus: '#91a4e0',
+    }
+    for (const marker of lastState?.traffic ?? []) {
+      const pixel = toCanvas(marker)
+      if (
+        pixel.x < -4 ||
+        pixel.x > width + 4 ||
+        pixel.y < -4 ||
+        pixel.y > height + 4
+      ) {
+        continue
+      }
+      context.beginPath()
+      context.arc(pixel.x, pixel.y, 3, 0, Math.PI * 2)
+      context.fillStyle = '#17221e'
+      context.fill()
+      context.beginPath()
+      context.arc(pixel.x, pixel.y, 2, 0, Math.PI * 2)
+      context.fillStyle = trafficColors[marker.type] ?? '#e5e8dc'
+      context.fill()
+    }
+
     const car = toCanvas(position)
     const visibleSpan = width / scale
     const visibleLocations = locations
@@ -456,8 +483,12 @@ export function createMinimap(canvas, modeLabel, elements, mapBounds, toWorldPos
     context.stroke()
   }
 
-  function update(position, heading) {
-    lastState = { position: { x: position.x, z: position.z }, heading }
+  function update(position, heading, traffic = []) {
+    lastState = {
+      position: { x: position.x, z: position.z },
+      heading,
+      traffic,
+    }
     draw(lastState.position, heading)
   }
 

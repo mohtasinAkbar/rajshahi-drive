@@ -1,76 +1,19 @@
 import * as THREE from 'three'
+import * as RAPIER from '@dimforge/rapier3d-compat'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
-import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { createMinimap } from './minimap.js'
 import { createScenery } from './scenery.js'
-import { createVehicle } from './vehicle.js'
+import {
+  createVehicle,
+  getVehicleSpecs,
+  initializeVehiclePhysics,
+} from './vehicle.js'
+import { createGarages } from './garages.js'
+import { createPedestrians } from './pedestrians.js'
+import { createTraffic } from './traffic.js'
+import { createVehicleAudio } from './vehicle-audio.js'
+import { VEHICLE_CONFIG } from './vehicle-config.js'
 import { ROAD_SURFACE_Y } from './road-geometry.js'
-
-const AMBIENT_OCCLUSION_SHADER = {
-  uniforms: {
-    tDiffuse: { value: null },
-    tDepth: { value: null },
-    resolution: { value: new THREE.Vector2(1, 1) },
-    cameraNear: { value: 1 },
-    cameraFar: { value: 10000 },
-  },
-  vertexShader: `
-    varying vec2 vUv;
-    void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `,
-  fragmentShader: `
-    uniform sampler2D tDiffuse;
-    uniform sampler2D tDepth;
-    uniform vec2 resolution;
-    uniform float cameraNear;
-    uniform float cameraFar;
-    varying vec2 vUv;
-
-    float viewDepth(float depth) {
-      float z = depth * 2.0 - 1.0;
-      return (2.0 * cameraNear * cameraFar) /
-        (cameraFar + cameraNear - z * (cameraFar - cameraNear));
-    }
-
-    float sampleOcclusion(vec2 pixelOffset, float centerDepth) {
-      vec2 uv = clamp(vUv + pixelOffset / resolution, vec2(0.0), vec2(1.0));
-      float depth = texture2D(tDepth, uv).x;
-      if (depth >= 0.999999) return 0.0;
-      float difference = centerDepth - viewDepth(depth);
-      return smoothstep(0.018, 0.16, difference) *
-        (1.0 - smoothstep(0.32, 0.9, difference));
-    }
-
-    void main() {
-      vec4 color = texture2D(tDiffuse, vUv);
-      float depth = texture2D(tDepth, vUv).x;
-      if (depth >= 0.999999) {
-        gl_FragColor = color;
-        return;
-      }
-
-      float centerDepth = viewDepth(depth);
-      float occlusion = 0.0;
-      occlusion += sampleOcclusion(vec2(1.5, 0.0), centerDepth);
-      occlusion += sampleOcclusion(vec2(-1.5, 0.0), centerDepth);
-      occlusion += sampleOcclusion(vec2(0.0, 1.5), centerDepth);
-      occlusion += sampleOcclusion(vec2(0.0, -1.5), centerDepth);
-      occlusion += sampleOcclusion(vec2(3.5, 0.0), centerDepth);
-      occlusion += sampleOcclusion(vec2(-3.5, 0.0), centerDepth);
-      occlusion += sampleOcclusion(vec2(0.0, 3.5), centerDepth);
-      occlusion += sampleOcclusion(vec2(0.0, -3.5), centerDepth);
-
-      float ambient = 1.0 - min(occlusion * 0.026, 0.2);
-      gl_FragColor = vec4(color.rgb * ambient, color.a);
-    }
-  `,
-}
 
 const ORIGIN_LAT = 24.365
 const ORIGIN_LON = 88.6025
@@ -105,6 +48,13 @@ export function toWorldPosition(point) {
     x: (point.lon - ORIGIN_LON) * METERS_PER_DEGREE_LON,
     z: -(point.lat - ORIGIN_LAT) * METERS_PER_DEGREE_LAT,
   }
+}
+
+function getVehicleHeading(vehicleModel) {
+  const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(
+    vehicleModel.quaternion,
+  )
+  return Math.atan2(-forward.x, -forward.z)
 }
 
 export function getWorldBounds(elements) {
@@ -250,6 +200,7 @@ function isWaterPolygon(tags) {
 }
 
 export async function initMap(container) {
+  await initializeVehiclePhysics()
   const response = await fetch('/map.json')
   if (!response.ok) {
     throw new Error(`Map request failed with status ${response.status}`)
@@ -291,35 +242,101 @@ export async function initMap(container) {
   ground.renderOrder = 0
   ground.name = 'osm-ground'
   scene.add(ground)
+  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 })
+  const eventQueue = new RAPIER.EventQueue(true)
+  world.timestep = VEHICLE_CONFIG.physics.fixedStepSeconds
+  const groundCollider = world.createCollider(
+    RAPIER.ColliderDesc.cuboid(
+      (mapBounds.maxX - mapBounds.minX) / 2,
+      0.2,
+      (mapBounds.maxZ - mapBounds.minZ) / 2,
+    )
+      .setTranslation(
+        (mapBounds.minX + mapBounds.maxX) / 2,
+      ROAD_SURFACE_Y - 0.2,
+        (mapBounds.minZ + mapBounds.maxZ) / 2,
+      )
+      .setFriction(0.95),
+  )
+  groundCollider.setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
   const scenery = createScenery(
     scene,
     data.elements,
     toWorldPosition,
     mapBounds,
   )
+  for (const building of scenery.buildingColliders) {
+    const body = world.createRigidBody(RAPIER.RigidBodyDesc.fixed())
+    body.userData = { kind: 'building' }
+    const collider = world.createCollider(
+      RAPIER.ColliderDesc.trimesh(building.vertices, building.indices)
+        .setFriction(0.7)
+        .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
+      body,
+    )
+    collider.setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
+  }
+  for (const obstacle of scenery.roadsideColliders) {
+    const body = world.createRigidBody(
+      RAPIER.RigidBodyDesc.fixed().setTranslation(
+        obstacle.x,
+        obstacle.y,
+        obstacle.z,
+      ),
+    )
+    body.userData = { kind: obstacle.kind }
+    const collider = world.createCollider(
+      RAPIER.ColliderDesc.cuboid(
+        obstacle.halfWidth,
+        obstacle.halfHeight,
+        obstacle.halfWidth,
+      )
+        .setFriction(0.7)
+        .setRestitution(0.25)
+        .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
+      body,
+    )
+    collider.setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
+  }
+  const garages = createGarages(
+    scene,
+    scenery.roads,
+    toWorldPosition,
+    scenery.roadSurfaceIndex,
+    scenery.buildingCollisionIndex,
+  )
+  const pedestrians = createPedestrians(
+    scene,
+    scenery.walkwayPaths,
+    scenery.crossings,
+  )
+  const traffic = createTraffic(scene, scenery.roads, world)
   addWater(scene, data.elements, clipPlanes)
   scene.add(new THREE.AmbientLight(0xffffff, 0.48))
   scene.add(new THREE.HemisphereLight(0xeaf3ff, 0x626b51, 0.9))
 
   const sunlight = new THREE.DirectionalLight(0xffe6c6, 2.1)
   sunlight.castShadow = true
-  sunlight.shadow.mapSize.set(1024, 1024)
-  sunlight.shadow.camera.left = -72
-  sunlight.shadow.camera.right = 72
-  sunlight.shadow.camera.top = 72
-  sunlight.shadow.camera.bottom = -72
+  sunlight.shadow.mapSize.set(2048, 2048)
+  sunlight.shadow.camera.left = -45
+  sunlight.shadow.camera.right = 45
+  sunlight.shadow.camera.top = 45
+  sunlight.shadow.camera.bottom = -45
   sunlight.shadow.camera.near = 1
   sunlight.shadow.camera.far = 220
   sunlight.shadow.camera.updateProjectionMatrix()
-  sunlight.shadow.bias = -0.00018
-  sunlight.shadow.normalBias = 0.035
-  sunlight.shadow.radius = 4
+  sunlight.shadow.bias = -0.00008
+  sunlight.shadow.normalBias = 0.018
+  sunlight.shadow.radius = 2
   sunlight.shadow.autoUpdate = false
   scene.add(sunlight, sunlight.target)
 
-  const vehicle = createVehicle(scene, toWorldPosition, ROAD_SURFACE_Y)
+  const vehicle = createVehicle(scene, world, ROAD_SURFACE_Y, eventQueue)
+  vehicle.setActive(false)
   const speedDisplay = document.querySelector('#speed strong')
   const cameraNameDisplay = document.querySelector('#camera-name')
+  const vehicleNameDisplay = document.querySelector('#vehicle-name')
+  const soundStatus = document.querySelector('#sound-status')
   const minimap = createMinimap(
     document.querySelector('#minimap'),
     document.querySelector('#minimap-mode'),
@@ -327,6 +344,22 @@ export async function initMap(container) {
     mapBounds,
     toWorldPosition,
   )
+  const startScreen = document.querySelector('#start-screen')
+  const pauseMenu = document.querySelector('#pause-menu')
+  const garageSelect = document.querySelector('#garage-select')
+  const startButton = document.querySelector('#start-game')
+  const audio = createVehicleAudio((muted) => {
+    soundStatus.textContent = muted ? 'MUTED' : 'ON'
+  })
+  for (const garage of garages) {
+    const option = document.createElement('option')
+    option.value = garage.id
+    option.textContent = garage.name
+    garageSelect.append(option)
+  }
+  let selectedVehicleType = 'car'
+  let gameStarted = false
+  let gamePaused = false
   const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 10000)
   const renderer = new THREE.WebGLRenderer({
     antialias: true,
@@ -342,21 +375,6 @@ export async function initMap(container) {
   renderer.shadowMap.autoUpdate = false
   container.append(renderer.domElement)
 
-  const composer = new EffectComposer(renderer)
-  composer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5))
-  for (const target of [composer.renderTarget1, composer.renderTarget2]) {
-    target.depthTexture = new THREE.DepthTexture()
-    target.depthTexture.type = THREE.UnsignedIntType
-    target.depthTexture.format = THREE.DepthFormat
-    target.depthTexture.minFilter = THREE.NearestFilter
-    target.depthTexture.magFilter = THREE.NearestFilter
-  }
-  composer.addPass(new RenderPass(scene, camera))
-  const ambientOcclusionPass = new ShaderPass(AMBIENT_OCCLUSION_SHADER)
-  ambientOcclusionPass.material.toneMapped = false
-  composer.addPass(ambientOcclusionPass)
-  composer.addPass(new OutputPass())
-
   const controls = new OrbitControls(camera, renderer.domElement)
   controls.enableDamping = true
   controls.maxPolarAngle = Math.PI / 2
@@ -367,6 +385,8 @@ export async function initMap(container) {
   let mapTransitionElapsed = 0
   let wholeMap = false
   let roadDebugVisible = false
+  let collisionThisFrame = false
+  let cameraShake = 0
   controls.enabled = false
   let previousFrame = performance.now()
   const cameraTarget = new THREE.Vector3()
@@ -378,6 +398,58 @@ export async function initMap(container) {
   let dragPointerId = null
   let lastPointerX = 0
   let lastPointerY = 0
+  vehicleNameDisplay.textContent = getVehicleSpecs(selectedVehicleType).label
+  for (const option of document.querySelectorAll('[data-vehicle]')) {
+    option.addEventListener('click', () => {
+      selectedVehicleType = option.dataset.vehicle
+      for (const sibling of document.querySelectorAll('[data-vehicle]')) {
+        sibling.classList.toggle('selected', sibling === option)
+      }
+    })
+  }
+
+  function startSelectedVehicle() {
+    const garage = garages.find((entry) => entry.id === garageSelect.value)
+    if (!garage) throw new Error('Choose a valid garage before starting')
+    selectedVehicleType = 'car'
+    vehicle.select(selectedVehicleType, garage.spawn)
+    vehicle.setActive(true)
+    gameStarted = true
+    gamePaused = false
+    startScreen.hidden = true
+    pauseMenu.hidden = true
+    vehicleNameDisplay.textContent = getVehicleSpecs(selectedVehicleType).label
+    speedDisplay.textContent = '0'
+    cameraModeIndex = 0
+    cameraNameDisplay.textContent = CAMERA_MODES[cameraModeIndex].name
+    controls.enabled = false
+    mapTransitioning = false
+    cameraTarget.copy(vehicle.model.position)
+    cameraTarget.y += 1.1
+  }
+
+  startButton.addEventListener('click', () => {
+    audio.unlock().catch((error) => console.error('Unable to start vehicle audio:', error))
+    startSelectedVehicle()
+  })
+
+  document.querySelector('#resume-game').addEventListener('click', () => {
+    gamePaused = false
+    pauseMenu.hidden = true
+    vehicle.setActive(true)
+  })
+
+  document.querySelector('#change-vehicle').addEventListener('click', () => {
+    gamePaused = false
+    gameStarted = false
+    vehicle.setActive(false)
+    vehicle.setVisible(false)
+    pauseMenu.hidden = true
+    startScreen.hidden = false
+  })
+
+  startSelectedVehicle()
+
   cameraNameDisplay.textContent = CAMERA_MODES[cameraModeIndex].name
   scenery.updateNear(vehicle.model.position, true)
 
@@ -406,7 +478,7 @@ export async function initMap(container) {
 
   function getCameraPose(car) {
     const mode = CAMERA_MODES[cameraModeIndex]
-    const heading = car.rotation.y
+    const heading = getVehicleHeading(car)
     const forward = new THREE.Vector3(-Math.sin(heading), 0, -Math.cos(heading))
     const right = new THREE.Vector3(Math.cos(heading), 0, -Math.sin(heading))
     const anchor = car.position.clone().add(new THREE.Vector3(0, 1.05, 0))
@@ -513,12 +585,38 @@ export async function initMap(container) {
       return
     }
 
+    if (event.repeat && event.code === 'KeyN') return
+    audio.unlock().catch((error) => console.error('Unable to start vehicle audio:', error))
+
+    if (event.code === 'Escape' && gameStarted) {
+      event.preventDefault()
+      gamePaused = !gamePaused
+      if (gamePaused) {
+        vehicle.setActive(false)
+        pauseMenu.hidden = false
+        for (const code of KEY_CODES) vehicle.setKey(code, false)
+        audio.setHorn(false)
+      } else {
+        vehicle.setActive(true)
+        pauseMenu.hidden = true
+      }
+      return
+    }
+
+    if (event.code === 'KeyN') {
+      event.preventDefault()
+      audio.toggleMuted()
+      return
+    }
+    if (!gameStarted || gamePaused) return
+
     if (
       event.repeat &&
       (event.code === 'KeyB' ||
         event.code === 'KeyC' ||
         event.code === 'KeyM' ||
-        event.code === 'KeyR')
+        event.code === 'KeyR' ||
+        event.code === 'KeyN')
     ) {
       return
     }
@@ -549,6 +647,12 @@ export async function initMap(container) {
       return
     }
 
+    if (event.code === 'KeyH') {
+      event.preventDefault()
+      audio.setHorn(true)
+      return
+    }
+
     if (KEY_CODES.has(event.code)) {
       event.preventDefault()
       if (cameraModeIndex !== MAP_MODE_INDEX) {
@@ -559,12 +663,14 @@ export async function initMap(container) {
 
   function handleKeyUp(event) {
     vehicle.setKey(event.code, false)
+    if (event.code === 'KeyH') audio.setHorn(false)
   }
 
   window.addEventListener('keydown', handleKeyDown)
   window.addEventListener('keyup', handleKeyUp)
   window.addEventListener('blur', () => {
     for (const code of KEY_CODES) vehicle.setKey(code, false)
+    audio.setHorn(false)
   })
 
   function resize() {
@@ -572,7 +678,6 @@ export async function initMap(container) {
     camera.aspect = aspect
     camera.updateProjectionMatrix()
     renderer.setSize(container.clientWidth, container.clientHeight)
-    composer.setSize(container.clientWidth, container.clientHeight)
     controls.update()
   }
 
@@ -582,19 +687,39 @@ export async function initMap(container) {
 
   renderer.setAnimationLoop(() => {
     const now = performance.now()
-    const delta = Math.min((now - previousFrame) / 1000, 0.05)
+    const delta = Math.min(
+      (now - previousFrame) / 1000,
+      VEHICLE_CONFIG.physics.maxFrameDeltaSeconds,
+    )
     previousFrame = now
-    const drivingEnabled = cameraModeIndex !== MAP_MODE_INDEX
+    const drivingEnabled =
+      gameStarted && !gamePaused && cameraModeIndex !== MAP_MODE_INDEX
     if (drivingEnabled) {
-      vehicle.update(
-        delta,
-        vehicle.getControls(),
-        scenery.buildingCollisionIndex.blocks,
+      traffic.update(delta, vehicle, pedestrians, camera)
+      const input = vehicle.getControls()
+      pedestrians.update(delta, vehicle.model.position)
+      const vehicleHeading = getVehicleHeading(vehicle.model)
+      const reverseHeading =
+        input.reverse && vehicle.currentSpeedMps <= 0.5
+          ? vehicleHeading + Math.PI
+          : vehicleHeading
+      input.autoBrake = pedestrians.isCrossingAhead(
+        vehicle.model.position,
+        reverseHeading,
       )
+      const collision = vehicle.update(delta, input)
+      collisionThisFrame = collision.impact
+      if (collision.impact) {
+        cameraShake = Math.min(
+          VEHICLE_CONFIG.camera.impactShakeMaximum,
+          cameraShake +
+            collision.impactStrength * VEHICLE_CONFIG.camera.impactShakeScale,
+        )
+      }
       const car = vehicle.model
       scenery.updateNear(car.position)
       sky.position.copy(car.position)
-      const shadowTexel = 144 / 1024
+      const shadowTexel = 90 / 2048
       const shadowX = Math.round(car.position.x / shadowTexel) * shadowTexel
       const shadowZ = Math.round(car.position.z / shadowTexel) * shadowTexel
       sunlight.position.set(shadowX - 55, car.position.y + 105, shadowZ + 65)
@@ -602,19 +727,47 @@ export async function initMap(container) {
       sunlight.target.updateMatrixWorld()
       sunlight.shadow.needsUpdate = true
       renderer.shadowMap.needsUpdate = true
+      const velocity = vehicle.physicsBody.linvel()
+      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(car.quaternion)
+      const lateralSpeed = velocity.x * right.x + velocity.z * right.z
+      const speed = vehicle.currentSpeedMps
+      audio.update({
+        speedKmh: vehicle.speedKmh,
+        throttle: input.forward ? 1 : input.reverse ? -0.5 : 0,
+        skid: Math.min(
+          Math.abs(lateralSpeed) / 5 +
+            Number(input.left || input.right) * Math.abs(speed) / 20,
+          1,
+        ),
+        braking: input.handbrake || input.autoBrake || (input.reverse && speed > 0.5),
+        impact: collisionThisFrame,
+      })
+    } else {
+      pedestrians.update(delta, vehicle.model.position)
+      audio.update({ speedKmh: 0 })
     }
 
-    minimap.update(vehicle.model.position, vehicle.model.rotation.y)
+    minimap.update(
+      vehicle.model.position,
+      getVehicleHeading(vehicle.model),
+      traffic.markers,
+    )
 
-    if (!drivingEnabled && !mapTransitioning) {
+    if ((!gameStarted || gamePaused || !drivingEnabled) && !mapTransitioning) {
       controls.update()
     } else {
       const pose = getCameraPose(vehicle.model)
       desiredCameraPosition.copy(pose.position)
       desiredCameraTarget.copy(pose.target)
-      const smoothing = 1 - Math.exp(-5 * delta)
+      const smoothing =
+        1 - Math.exp(-VEHICLE_CONFIG.camera.followDamping * delta)
       camera.position.lerp(desiredCameraPosition, smoothing)
       cameraTarget.lerp(desiredCameraTarget, smoothing)
+      cameraShake *= Math.exp(-VEHICLE_CONFIG.camera.impactShakeDecay * delta)
+      if (cameraShake > 0.001) {
+        camera.position.x += Math.sin(now * 0.065) * cameraShake
+        camera.position.y += Math.cos(now * 0.083) * cameraShake * 0.6
+      }
       camera.lookAt(cameraTarget)
 
       if (mapTransitioning) {
@@ -630,15 +783,7 @@ export async function initMap(container) {
       }
     }
     speedDisplay.textContent = String(vehicle.speedKmh)
-    ambientOcclusionPass.uniforms.tDepth.value =
-      composer.readBuffer.depthTexture
-    ambientOcclusionPass.uniforms.resolution.value.set(
-      composer.readBuffer.width,
-      composer.readBuffer.height,
-    )
-    ambientOcclusionPass.uniforms.cameraNear.value = camera.near
-    ambientOcclusionPass.uniforms.cameraFar.value = camera.far
-    composer.render()
+    renderer.render(scene, camera)
   })
 }
 

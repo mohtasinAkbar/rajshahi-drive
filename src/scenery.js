@@ -9,7 +9,7 @@ import {
 } from './road-geometry.js'
 
 const INSTANCE_CELL_SIZE = 128
-const INSTANCE_VISIBLE_RADIUS = 255
+const INSTANCE_VISIBLE_RADIUS = 190
 
 const BUILDING_COLORS = [
   0xcdbda8, 0xd8cdbc, 0xc6b49b, 0xd1c4b1,
@@ -658,7 +658,9 @@ function addBuildings(
   roadAreaIndex,
 ) {
   const geometriesByCell = new Map()
+  const buildingMeshes = []
   const collisionPolygons = []
+  const buildingColliders = []
   let skippedBuildings = 0
 
   for (const { way, ring } of footprints) {
@@ -713,9 +715,18 @@ function addBuildings(
     addBuildingDetails(scene, instances, ring, height, floors, seed, way.tags)
   }
 
-  for (const geometries of geometriesByCell.values()) {
+  for (const [cellKey, geometries] of geometriesByCell) {
     const mergedGeometry = mergeGeometries(geometries, false)
     if (!mergedGeometry) throw new Error('Unable to merge building geometries')
+    const vertexCount = mergedGeometry.getAttribute('position').count
+    buildingColliders.push({
+      vertices: Float32Array.from(
+        mergedGeometry.getAttribute('position').array,
+      ),
+      indices: mergedGeometry.index
+        ? Uint32Array.from(mergedGeometry.index.array)
+        : Uint32Array.from({ length: vertexCount }, (_, index) => index),
+    })
     for (const geometry of geometries) geometry.dispose()
 
     const material = new THREE.MeshStandardMaterial({
@@ -729,11 +740,16 @@ function addBuildings(
     const buildings = new THREE.Mesh(mergedGeometry, material)
     buildings.castShadow = true
     buildings.receiveShadow = true
+    buildings.visible = false
     scene.add(buildings)
+    const [cellX, cellZ] = cellKey.split(',').map(Number)
+    buildingMeshes.push({ cellX, cellZ, mesh: buildings })
   }
 
   return {
     collisionIndex: createBuildingCollisionIndex(collisionPolygons),
+    buildingColliders,
+    buildingMeshes,
     skippedBuildings,
   }
 }
@@ -777,6 +793,7 @@ function addRoadsideProps(
   instances,
 ) {
   const placements = new Map()
+  const collisionProps = []
 
   function isClear(position, heading, roadClearance = 1.25) {
     if (roadAreaIndex.blocksPoint(position, roadClearance)) return false
@@ -856,6 +873,14 @@ function addRoadsideProps(
           if (isClear(position, roadHeading)) {
             const variation =
               ((index + Math.round(position.x)) % 3 + 3) % 3
+            collisionProps.push({
+              x: position.x,
+              y: 1.65,
+              z: position.z,
+              halfWidth: 0.22,
+              halfHeight: 1.65,
+              kind: 'pole',
+            })
             instances.add(
               'treeTrunk',
               { x: position.x, y: 1.65, z: position.z },
@@ -878,6 +903,14 @@ function addRoadsideProps(
               z: sample.z + normalZ * side * (width / 2 + 7),
             }
             if (isClear(lampPosition, roadHeading)) {
+              collisionProps.push({
+                x: lampPosition.x,
+                y: 3.05,
+                z: lampPosition.z,
+                halfWidth: 0.1,
+                halfHeight: 3.05,
+                kind: 'pole',
+              })
               const towardRoadX = -normalX * side
               const towardRoadZ = -normalZ * side
               const armRotation = Math.atan2(-towardRoadZ, towardRoadX)
@@ -918,6 +951,14 @@ function addRoadsideProps(
             isClear(position, roadHeading)
           ) {
             const variation = index % 2
+            collisionProps.push({
+              x: position.x,
+              y: 1.55,
+              z: position.z,
+              halfWidth: 0.21,
+              halfHeight: 1.55,
+              kind: 'pole',
+            })
             instances.add(
               'treeTrunk',
               { x: position.x, y: 1.55, z: position.z },
@@ -964,6 +1005,14 @@ function addRoadsideProps(
               }
             }
 
+            collisionProps.push({
+              x: position.x,
+              y: 3.65,
+              z: position.z,
+              halfWidth: 0.12,
+              halfHeight: 3.65,
+              kind: 'pole',
+            })
             instances.add(
               'powerPole',
               { x: position.x, y: 3.65, z: position.z },
@@ -997,6 +1046,24 @@ function addRoadsideProps(
 
       if (isClear(position, roadHeading)) {
         const signColor = 0x285344
+        collisionProps.push(
+          {
+            x: position.x - 0.52,
+            y: 1.4,
+            z: position.z,
+            halfWidth: 0.07,
+            halfHeight: 1.4,
+            kind: 'pole',
+          },
+          {
+            x: position.x + 0.52,
+            y: 1.4,
+            z: position.z,
+            halfWidth: 0.07,
+            halfHeight: 1.4,
+            kind: 'pole',
+          },
+        )
         instances.add(
           'streetSignPost',
           { x: position.x - 0.52, y: 1.4, z: position.z },
@@ -1027,6 +1094,7 @@ function addRoadsideProps(
       }
     }
   }
+  return collisionProps
 }
 
 export function createScenery(scene, elements, toWorldPosition, groundBounds) {
@@ -1075,7 +1143,7 @@ export function createScenery(scene, elements, toWorldPosition, groundBounds) {
       `skipped buildings: ${buildings.skippedBuildings}; ` +
       `remaining overlaps: ${buildingOverlapsRemaining}`,
   )
-  addRoadsideProps(
+  const roadsideColliders = addRoadsideProps(
     scene,
     elements,
     toWorldPosition,
@@ -1083,10 +1151,36 @@ export function createScenery(scene, elements, toWorldPosition, groundBounds) {
     roadData.roadAreaIndex,
     instances,
   )
-  const updateNear = instances.finish()
+  const updateInstancesNear = instances.finish()
+  let previousBuildingCell = ''
+  function updateNear(position, force = false) {
+    updateInstancesNear(position, force)
+    const cellX = Math.floor(position.x / INSTANCE_CELL_SIZE)
+    const cellZ = Math.floor(position.z / INSTANCE_CELL_SIZE)
+    const currentCell = `${cellX},${cellZ}`
+    if (!force && currentCell === previousBuildingCell) return
+    previousBuildingCell = currentCell
+
+    const radiusSquared = INSTANCE_VISIBLE_RADIUS ** 2
+    for (const { cellX: buildingCellX, cellZ: buildingCellZ, mesh } of buildings.buildingMeshes) {
+      const left = buildingCellX * INSTANCE_CELL_SIZE
+      const right = left + INSTANCE_CELL_SIZE
+      const top = buildingCellZ * INSTANCE_CELL_SIZE
+      const bottom = top + INSTANCE_CELL_SIZE
+      const dx = Math.max(left - position.x, 0, position.x - right)
+      const dz = Math.max(top - position.z, 0, position.z - bottom)
+      mesh.visible = dx * dx + dz * dz <= radiusSquared
+    }
+  }
 
   return {
     buildingCollisionIndex: buildings.collisionIndex,
+    buildingColliders: buildings.buildingColliders,
+    roadsideColliders,
+    roadSurfaceIndex: roadData.roadAreaIndex.roadSurfaceIndex,
+    roads: roadData.roads,
+    crossings: roadData.crossings,
+    walkwayPaths: roadData.walkwayPaths,
     updateNear,
     setRoadDebugVisible: roadScene.setDebugVisible,
   }

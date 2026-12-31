@@ -76,6 +76,11 @@ body,
   font-weight: 600;
 }
 
+#vehicle-name {
+  color: #fff;
+  font-weight: 600;
+}
+
 #driving-hud kbd {
   display: inline-block;
   min-width: 20px;
@@ -85,6 +90,149 @@ body,
   color: #fff;
   font: inherit;
   text-align: center;
+}
+
+.game-menu {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgb(13 20 18 / 64%);
+  backdrop-filter: blur(7px);
+}
+
+.game-menu[hidden] {
+  display: none;
+}
+
+.menu-card {
+  width: min(660px, 100%);
+  padding: clamp(22px, 4vw, 42px);
+  border: 1px solid rgb(255 255 255 / 28%);
+  border-radius: 14px;
+  background: #1d2825;
+  color: #f7f4ed;
+  box-shadow: 0 20px 70px rgb(0 0 0 / 36%);
+}
+
+.menu-card h1 {
+  margin: 8px 0;
+  color: #f7f4ed;
+  font-size: clamp(30px, 5vw, 48px);
+  letter-spacing: -0.04em;
+}
+
+.eyebrow {
+  margin: 0;
+  color: #d7ba78;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.13em;
+}
+
+.menu-subtitle {
+  margin-bottom: 22px;
+  color: #c3cdc6;
+  font-size: 14px;
+}
+
+.vehicle-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vehicle-choice {
+  min-height: 100px;
+  padding: 14px 12px;
+  border: 1px solid #495a52;
+  border-radius: 8px;
+  background: #283631;
+  color: #f7f4ed;
+  cursor: pointer;
+  text-align: left;
+}
+
+.vehicle-choice:hover,
+.vehicle-choice.selected {
+  border-color: #dfbd70;
+  background: #34443d;
+}
+
+.vehicle-choice strong,
+.vehicle-choice span {
+  display: block;
+}
+
+.vehicle-choice strong {
+  margin-bottom: 8px;
+  font-size: 14px;
+}
+
+.vehicle-choice span {
+  color: #c1ccc4;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.garage-picker {
+  display: grid;
+  gap: 7px;
+  margin: 18px 0;
+  color: #d5ded8;
+  font-size: 13px;
+}
+
+.garage-picker select {
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid #53675c;
+  border-radius: 6px;
+  background: #283631;
+  color: #fff;
+  font: inherit;
+}
+
+.primary-button,
+.secondary-button {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.primary-button {
+  background: #dfbd70;
+  color: #202821;
+}
+
+.primary-button:hover {
+  background: #ecd28f;
+}
+
+.secondary-button {
+  margin-top: 10px;
+  border: 1px solid #53675c;
+  background: #283631;
+  color: #f7f4ed;
+}
+
+.secondary-button:hover {
+  background: #34443d;
+}
+
+.pause-card {
+  width: min(420px, 100%);
+}
+
+.pause-card .primary-button {
+  margin-top: 22px;
 }
 
 #minimap-panel {
@@ -141,11 +289,31 @@ body,
 }
 
 @media (max-width: 640px) {
+  #driving-hud {
+    top: 10px;
+    left: 10px;
+    max-width: calc(100vw - 120px);
+    padding: 9px 10px;
+  }
+
+  #driving-hud p {
+    max-width: 210px;
+    font-size: 10px;
+  }
+
   #minimap-panel {
     top: 154px;
     right: 12px;
     transform: scale(0.9);
     transform-origin: top right;
+  }
+
+  .vehicle-options {
+    grid-template-columns: 1fr;
+  }
+
+  .vehicle-choice {
+    min-height: 70px;
   }
 }
 

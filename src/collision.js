@@ -62,14 +62,21 @@ function isPointInsidePolygon(point, ring) {
   return inside
 }
 
-function isPointInsideRectangle(point, center, cosine, sine) {
+function isPointInsideRectangle(
+  point,
+  center,
+  cosine,
+  sine,
+  halfWidth,
+  halfLength,
+) {
   const dx = point.x - center.x
   const dz = point.z - center.z
   const localX = cosine * dx - sine * dz
   const localZ = sine * dx + cosine * dz
   return (
-    Math.abs(localX) < CAR_HALF_WIDTH - EPSILON &&
-    Math.abs(localZ) < CAR_HALF_LENGTH - EPSILON
+    Math.abs(localX) < halfWidth - EPSILON &&
+    Math.abs(localZ) < halfLength - EPSILON
   )
 }
 
@@ -184,24 +191,49 @@ export function distanceSegmentToPolygon(start, end, ring) {
   return minimum
 }
 
-function rectangleCorners(center, cosine, sine) {
+function rectangleCorners(
+  center,
+  cosine,
+  sine,
+  halfWidth = CAR_HALF_WIDTH,
+  halfLength = CAR_HALF_LENGTH,
+) {
   return [
-    [-CAR_HALF_WIDTH, -CAR_HALF_LENGTH],
-    [CAR_HALF_WIDTH, -CAR_HALF_LENGTH],
-    [CAR_HALF_WIDTH, CAR_HALF_LENGTH],
-    [-CAR_HALF_WIDTH, CAR_HALF_LENGTH],
+    [-halfWidth, -halfLength],
+    [halfWidth, -halfLength],
+    [halfWidth, halfLength],
+    [-halfWidth, halfLength],
   ].map(([x, z]) => ({
     x: center.x + cosine * x + sine * z,
     z: center.z - sine * x + cosine * z,
   }))
 }
 
-function intersectsRectangle(ring, rectangle, center, cosine, sine) {
+function intersectsRectangle(
+  ring,
+  rectangle,
+  center,
+  cosine,
+  sine,
+  halfWidth,
+  halfLength,
+) {
   if (rectangle.some((corner) => isPointInsidePolygon(corner, ring))) {
     return true
   }
 
-  if (ring.some((point) => isPointInsideRectangle(point, center, cosine, sine))) {
+  if (
+    ring.some((point) =>
+      isPointInsideRectangle(
+        point,
+        center,
+        cosine,
+        sine,
+        halfWidth,
+        halfLength,
+      ),
+    )
+  ) {
     return true
   }
 
@@ -278,20 +310,59 @@ export function createPolygonSpatialIndex(polygons, cellSize = GRID_CELL_SIZE) {
     return intersectingPolygons(ring).length > 0
   }
 
-  return { buildings, queryBounds, intersectingPolygons, intersectsPolygon }
+  function containsPoint(point) {
+    const bounds = {
+      minX: point.x - EPSILON,
+      maxX: point.x + EPSILON,
+      minZ: point.z - EPSILON,
+      maxZ: point.z + EPSILON,
+    }
+    return queryBounds(bounds).some((candidate) =>
+      pointInPolygonOrOnBoundary(point, candidate.ring),
+    )
+  }
+
+  return {
+    buildings,
+    queryBounds,
+    intersectingPolygons,
+    intersectsPolygon,
+    containsPoint,
+  }
 }
 
 export function createBuildingCollisionIndex(polygons) {
   const index = createPolygonSpatialIndex(polygons)
 
-  function blocks(position, heading) {
+  function blocks(
+    position,
+    heading,
+    halfWidth = CAR_HALF_WIDTH,
+    halfLength = CAR_HALF_LENGTH,
+  ) {
     const cosine = Math.cos(heading)
     const sine = Math.sin(heading)
-    const rectangle = rectangleCorners(position, cosine, sine)
+    const rectangle = rectangleCorners(
+      position,
+      cosine,
+      sine,
+      halfWidth,
+      halfLength,
+    )
     const bounds = getBounds(rectangle)
 
     for (const building of index.queryBounds(bounds)) {
-      if (intersectsRectangle(building.ring, rectangle, position, cosine, sine)) {
+      if (
+        intersectsRectangle(
+          building.ring,
+          rectangle,
+          position,
+          cosine,
+          sine,
+          halfWidth,
+          halfLength,
+        )
+      ) {
         return true
       }
     }

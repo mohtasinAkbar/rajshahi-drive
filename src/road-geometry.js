@@ -251,11 +251,59 @@ export function createRoadAreaIndex(roads, junctionAreas = []) {
     ...junctionAreas,
   ]
   const index = createPolygonSpatialIndex(polygons)
+  const roadSurfacePolygons = [
+    ...roadAreas.flatMap((area) =>
+      area.roadLeft.slice(0, -1).map((left, segmentIndex) => [
+        left,
+        area.roadLeft[segmentIndex + 1],
+        area.roadRight[segmentIndex + 1],
+        area.roadRight[segmentIndex],
+      ]),
+    ),
+    ...junctionAreas,
+  ]
+  const roadSurfaceIndex = createPolygonSpatialIndex(roadSurfacePolygons)
 
   return {
     roadAreas,
     intersectingPolygons: index.intersectingPolygons,
     intersectsPolygon: index.intersectsPolygon,
+    roadSurfaceIndex: {
+      containsPoint: roadSurfaceIndex.containsPoint,
+      containsVehicleFootprint(center, heading, halfWidth, halfLength) {
+        const cosine = Math.cos(heading)
+        const sine = Math.sin(heading)
+        const corners = [
+          [-halfWidth, -halfLength],
+          [halfWidth, -halfLength],
+          [halfWidth, halfLength],
+          [-halfWidth, halfLength],
+        ].map(([x, z]) => ({
+          x: center.x + cosine * x + sine * z,
+          z: center.z - sine * x + cosine * z,
+        }))
+
+        for (let edge = 0; edge < corners.length; edge += 1) {
+          const start = corners[edge]
+          const end = corners[(edge + 1) % corners.length]
+          const steps = Math.ceil(
+            Math.hypot(end.x - start.x, end.z - start.z) / 0.3,
+          )
+          for (let step = 0; step <= steps; step += 1) {
+            const ratio = step / Math.max(steps, 1)
+            if (
+              !roadSurfaceIndex.containsPoint({
+                x: start.x + (end.x - start.x) * ratio,
+                z: start.z + (end.z - start.z) * ratio,
+              })
+            ) {
+              return false
+            }
+          }
+        }
+        return true
+      },
+    },
     blocksPoint(point, padding = 0) {
       const radius = Math.max(padding, 0.005)
       return index.intersectsPolygon([
@@ -603,6 +651,99 @@ function pointAtDistance(points, distance) {
   }
 }
 
+function roadLength(points) {
+  return points.slice(1).reduce((total, point, index) => {
+    const previous = points[index]
+    return total + Math.hypot(point.x - previous.x, point.z - previous.z)
+  }, 0)
+}
+
+function roadPointAtDistance(road, distance) {
+  let remaining = distance
+  for (let index = 1; index < road.points.length; index += 1) {
+    const start = road.points[index - 1]
+    const end = road.points[index]
+    const length = Math.hypot(end.x - start.x, end.z - start.z)
+    if (remaining <= length || index === road.points.length - 1) {
+      const ratio = length > 0 ? Math.min(1, remaining / length) : 0
+      return {
+        point: {
+          x: start.x + (end.x - start.x) * ratio,
+          z: start.z + (end.z - start.z) * ratio,
+        },
+        width:
+          road.pointWidths[index - 1] +
+          (road.pointWidths[index] - road.pointWidths[index - 1]) * ratio,
+        edgeWidth:
+          road.edgeWidths[index - 1] +
+          (road.edgeWidths[index] - road.edgeWidths[index - 1]) * ratio,
+      }
+    }
+    remaining -= length
+  }
+
+  const endIndex = road.points.length - 1
+  return {
+    point: road.points[endIndex],
+    width: road.pointWidths[endIndex],
+    edgeWidth: road.edgeWidths[endIndex],
+  }
+}
+
+function sliceRoad(road, startDistance, endDistance) {
+  const start = roadPointAtDistance(road, startDistance)
+  const end = roadPointAtDistance(road, endDistance)
+  const points = [start.point]
+  const pointWidths = [start.width]
+  const edgeWidths = [start.edgeWidth]
+  let traveled = 0
+
+  for (let index = 1; index < road.points.length - 1; index += 1) {
+    const previous = road.points[index - 1]
+    const current = road.points[index]
+    traveled += Math.hypot(current.x - previous.x, current.z - previous.z)
+    if (traveled <= startDistance || traveled >= endDistance) continue
+    points.push(current)
+    pointWidths.push(road.pointWidths[index])
+    edgeWidths.push(road.edgeWidths[index])
+  }
+
+  points.push(end.point)
+  pointWidths.push(end.width)
+  edgeWidths.push(end.edgeWidth)
+  return { ...road, points, pointWidths, edgeWidths }
+}
+
+function getRoadFeatureParts(road) {
+  const length = roadLength(road.points)
+  const gaps = (road.junctionGaps ?? [])
+    .map(({ station, radius }) => ({
+      start: Math.max(0, station - radius),
+      end: Math.min(length, station + radius),
+    }))
+    .sort((first, second) => first.start - second.start)
+  const mergedGaps = []
+  for (const gap of gaps) {
+    const previous = mergedGaps[mergedGaps.length - 1]
+    if (previous && gap.start <= previous.end) {
+      previous.end = Math.max(previous.end, gap.end)
+    } else {
+      mergedGaps.push({ ...gap })
+    }
+  }
+
+  const parts = []
+  let start = 0
+  for (const gap of mergedGaps) {
+    if (gap.start - start > 0.1) {
+      parts.push(sliceRoad(road, start, gap.start))
+    }
+    start = gap.end
+  }
+  if (length - start > 0.1) parts.push(sliceRoad(road, start, length))
+  return parts
+}
+
 function appendCenterDashes(vertices, points, y, centerOffset = 0) {
   let totalLength = 0
   for (let index = 1; index < points.length; index += 1) {
@@ -806,6 +947,104 @@ function addNodeArm(node, point, neighbor, road, segmentIndex, pointIndex) {
   })
 }
 
+function getRoadStation(road, pointIndex) {
+  let station = 0
+  for (let index = 1; index <= pointIndex; index += 1) {
+    station += Math.hypot(
+      road.points[index].x - road.points[index - 1].x,
+      road.points[index].z - road.points[index - 1].z,
+    )
+  }
+  return station
+}
+
+function configureJunctionFeatures(nodes) {
+  const crossings = []
+
+  for (const node of nodes.values()) {
+    if (node.roads.size < 2) continue
+    const entries = [...node.roads.values()].map((road) => {
+      const pointIndex = road.points.findIndex(
+        (point) => getNodeKey(point) === getNodeKey(node.point),
+      )
+      const before = road.points[Math.max(0, pointIndex - 1)]
+      const after = road.points[Math.min(road.points.length - 1, pointIndex + 1)]
+      const dx = after.x - before.x
+      const dz = after.z - before.z
+      const length = Math.hypot(dx, dz)
+      return {
+        road,
+        pointIndex,
+        station: getRoadStation(road, pointIndex),
+        directionX: length > 0 ? dx / length : 0,
+        directionZ: length > 0 ? dz / length : 0,
+      }
+    })
+
+    for (const entry of entries) {
+      const { road } = entry
+      if (!MAIN_ROADS.has(road.type)) continue
+      const crossingRoads = entries.filter(
+        (other) =>
+          other.road.id !== road.id &&
+          Math.abs(
+            entry.directionX * other.directionX +
+              entry.directionZ * other.directionZ,
+          ) < 0.82,
+      )
+      if (crossingRoads.length === 0) continue
+
+      const junctionRadius = Math.max(
+        3.2,
+        ...crossingRoads.map(
+          ({ road: other }) =>
+            other.pointWidths[other.points.findIndex(
+              (point) => getNodeKey(point) === getNodeKey(node.point),
+            )] / 2 +
+            2.2,
+        ),
+      )
+      road.junctionGaps ??= []
+      road.junctionGaps.push({
+        station: entry.station,
+        radius: junctionRadius,
+        node: node.point,
+      })
+
+      for (const approach of [-1, 1]) {
+        const crossingDistance = entry.station + approach * (junctionRadius + 1.45)
+        const roadLengthMeters = roadLength(road.points)
+        if (crossingDistance < 0 || crossingDistance > roadLengthMeters) continue
+        const sample = pointAtDistance(road.points, crossingDistance)
+        const widthAtCrossing = roadPointAtDistance(
+          road,
+          crossingDistance,
+        ).width
+        const acrossX = -sample.directionZ
+        const acrossZ = sample.directionX
+        const crossing = {
+          x: sample.x,
+          z: sample.z,
+          directionX: sample.directionX,
+          directionZ: sample.directionZ,
+          acrossX,
+          acrossZ,
+          width: widthAtCrossing,
+          approach,
+          roadId: road.id,
+          node: node.point,
+          sidewalkOffset:
+            widthAtCrossing / 2 +
+            roadPointAtDistance(road, crossingDistance).edgeWidth / 2,
+        }
+        crossings.push(crossing)
+      }
+    }
+  }
+
+  return crossings
+}
+
 export function buildRoadGeometry(
   elements,
   toWorldPosition,
@@ -826,6 +1065,7 @@ export function buildRoadGeometry(
   const turnArrowVertices = []
   const shoulderVertices = []
   const medianVertices = []
+  const walkwayPaths = []
   const nodes = new Map()
   const roads = []
 
@@ -925,154 +1165,161 @@ export function buildRoadGeometry(
 
   const conflictReport = narrowRoadsForBuildings(roads, buildingRings)
   for (const road of roads) road.area = getRoadArea(road)
+  const crossings = configureJunctionFeatures(nodes)
 
   for (const road of roads) {
-    const {
-      points,
-      pointWidths,
-      edgeWidths,
-      area,
-      surfaceType,
-      color,
-      type,
-      tags,
-    } = road
-    const surface = roadSurfaces[surfaceType]
+    const surface = roadSurfaces[road.surfaceType]
     appendRibbonFromSides(
       surface.vertices,
-      points,
-      area.roadLeft,
-      area.roadRight,
+      road.points,
+      road.area.roadLeft,
+      road.area.roadRight,
       ROAD_SURFACE_Y,
       surface.colors,
-      color,
+      road.color,
     )
-    if (MAIN_ROADS.has(type)) {
-      const sidewalkY = 0.235
-      const curbWidth = 0.16
-      if (edgeWidths.some((width) => width > 0.001)) {
+
+    for (const part of getRoadFeatureParts(road)) {
+      const { points, pointWidths, edgeWidths, tags, type } = part
+      const area = getRoadArea(part)
+      if (MAIN_ROADS.has(type)) {
+        const sidewalkY = 0.235
+        const curbWidth = 0.16
+        if (edgeWidths.some((width) => width > 0.001)) {
+          for (const [inner, outer] of [
+            [area.roadLeft, area.left],
+            [area.roadRight, area.right],
+          ]) {
+            walkwayPaths.push({
+              points: inner.map((point, index) => ({
+                x: (point.x + outer[index].x) / 2,
+                z: (point.z + outer[index].z) / 2,
+              })),
+            })
+          }
+          appendRibbon(
+            sidewalkVertices,
+            points,
+            edgeWidths.map((width) => width / 2),
+            sidewalkY,
+            area.roadHalfWidths.map((width) => -width - 0.85),
+          )
+          appendRibbon(
+            sidewalkVertices,
+            points,
+            edgeWidths.map((width) => width / 2),
+            sidewalkY,
+            area.roadHalfWidths.map((width) => width + 0.85),
+          )
+          appendVerticalStrip(
+            curbVertices,
+            area.roadLeft,
+            ROAD_SURFACE_Y,
+            sidewalkY,
+            edgeWidths,
+          )
+          appendVerticalStrip(
+            curbVertices,
+            area.roadRight,
+            ROAD_SURFACE_Y,
+            sidewalkY,
+            edgeWidths,
+          )
+          const curbWidths = edgeWidths.map((width) =>
+            Math.min(width, curbWidth),
+          )
+          for (const side of [-1, 1]) {
+            appendRibbon(
+              curbVertices,
+              points,
+              curbWidths.map((width) => width / 2),
+              sidewalkY + 0.01,
+              curbWidths.map(
+                (width, index) =>
+                  side * (area.roadHalfWidths[index] + width / 2),
+              ),
+            )
+          }
+        }
+
+        for (const side of [-1, 1]) {
+          appendRibbon(
+            whiteMarkingVertices,
+            points,
+            0.055,
+            ROAD_MARKING_Y,
+            pointWidths.map((pointWidth) => side * (pointWidth / 2 - 0.15)),
+          )
+        }
+
+        const oneWay =
+          tags.oneway === 'yes' ||
+          tags.oneway === '1' ||
+          tags.oneway === '-1'
+        const lanes = Math.round(parseLaneCount(tags.lanes) ?? 0)
+        if (!oneWay && (part.width >= 6 || lanes >= 2)) {
+          appendCenterDashes(yellowMarkingVertices, points, ROAD_MARKING_Y)
+        }
+        if (oneWay && lanes >= 2) {
+          for (let lane = 1; lane < lanes; lane += 1) {
+            appendCenterDashes(
+              whiteMarkingVertices,
+              points,
+              ROAD_MARKING_Y,
+              part.width / 2 - (part.width * lane) / lanes,
+            )
+          }
+        } else if (!oneWay && lanes >= 4) {
+          for (let lane = 1; lane < lanes; lane += 1) {
+            if (lanes % 2 === 0 && lane === lanes / 2) continue
+            appendCenterDashes(
+              whiteMarkingVertices,
+              points,
+              ROAD_MARKING_Y,
+              part.width / 2 - (part.width * lane) / lanes,
+            )
+          }
+        }
+
+        if (
+          part.maxWidth >= 10 &&
+          (tags.dual_carriageway === 'yes' ||
+            tags.divided === 'yes' ||
+            tags.median === 'yes')
+        ) {
+          appendRibbon(medianVertices, points, 0.46, 0.28)
+          const medianSides = getRibbonSides(points, 0.46)
+          appendVerticalStrip(
+            medianVertices,
+            medianSides.left,
+            ROAD_SURFACE_Y,
+            0.28,
+          )
+          appendVerticalStrip(
+            medianVertices,
+            medianSides.right,
+            ROAD_SURFACE_Y,
+            0.28,
+          )
+        }
+      } else if (edgeWidths.some((width) => width > 0.001)) {
         appendRibbonFromSides(
-          sidewalkVertices,
+          shoulderVertices,
           points,
           area.left,
           area.roadLeft,
-          sidewalkY,
+          0.015,
         )
         appendRibbonFromSides(
-          sidewalkVertices,
+          shoulderVertices,
           points,
           area.roadRight,
           area.right,
-          sidewalkY,
-        )
-        appendVerticalStrip(
-          curbVertices,
-          area.roadLeft,
-          ROAD_SURFACE_Y,
-          sidewalkY,
-          edgeWidths,
-        )
-        appendVerticalStrip(
-          curbVertices,
-          area.roadRight,
-          ROAD_SURFACE_Y,
-          sidewalkY,
-          edgeWidths,
-        )
-        const curbWidths = edgeWidths.map((width) =>
-          Math.min(width, curbWidth),
-        )
-        for (const side of [-1, 1]) {
-          appendRibbon(
-            curbVertices,
-            points,
-            curbWidths.map((width) => width / 2),
-            sidewalkY + 0.01,
-            curbWidths.map(
-              (width, index) =>
-                side * (area.roadHalfWidths[index] + width / 2),
-            ),
-          )
-        }
-      }
-
-      for (const side of [-1, 1]) {
-        appendRibbon(
-          whiteMarkingVertices,
-          points,
-          0.055,
-          ROAD_MARKING_Y,
-          pointWidths.map((pointWidth) => side * (pointWidth / 2 - 0.15)),
+          0.015,
         )
       }
-
-      const oneWay =
-        tags.oneway === 'yes' ||
-        tags.oneway === '1' ||
-        tags.oneway === '-1'
-      const lanes = Math.round(parseLaneCount(tags.lanes) ?? 0)
-      if (!oneWay && (road.width >= 6 || lanes >= 2)) {
-        appendCenterDashes(yellowMarkingVertices, points, ROAD_MARKING_Y)
-      }
-      if (oneWay && lanes >= 2) {
-        for (let lane = 1; lane < lanes; lane += 1) {
-          appendCenterDashes(
-            whiteMarkingVertices,
-            points,
-            ROAD_MARKING_Y,
-            road.width / 2 - (road.width * lane) / lanes,
-          )
-        }
-      } else if (!oneWay && lanes >= 4) {
-        for (let lane = 1; lane < lanes; lane += 1) {
-          if (lanes % 2 === 0 && lane === lanes / 2) continue
-          appendCenterDashes(
-            whiteMarkingVertices,
-            points,
-            ROAD_MARKING_Y,
-            road.width / 2 - (road.width * lane) / lanes,
-          )
-        }
-      }
-
-      if (
-        road.maxWidth >= 10 &&
-        (tags.dual_carriageway === 'yes' ||
-          tags.divided === 'yes' ||
-          tags.median === 'yes')
-      ) {
-        appendRibbon(medianVertices, points, 0.46, 0.28)
-        const medianSides = getRibbonSides(points, 0.46)
-        appendVerticalStrip(
-          medianVertices,
-          medianSides.left,
-          ROAD_SURFACE_Y,
-          0.28,
-        )
-        appendVerticalStrip(
-          medianVertices,
-          medianSides.right,
-          ROAD_SURFACE_Y,
-          0.28,
-        )
-      }
-    } else if (edgeWidths.some((width) => width > 0.001)) {
-      appendRibbonFromSides(
-        shoulderVertices,
-        points,
-        area.left,
-        area.roadLeft,
-        0.015,
-      )
-      appendRibbonFromSides(
-        shoulderVertices,
-        points,
-        area.roadRight,
-        area.right,
-        0.015,
-      )
+      appendTaggedTurnArrows(turnArrowVertices, part, ROAD_MARKING_Y)
     }
-    appendTaggedTurnArrows(turnArrowVertices, road, ROAD_MARKING_Y)
   }
 
   let junctionCount = 0
@@ -1127,90 +1374,60 @@ export function buildRoadGeometry(
       )
     }
 
-    const entries = [...node.roads.values()].map((road) => {
-      const index = road.points.findIndex(
-        (point) => getNodeKey(point) === getNodeKey(node.point),
+  }
+
+  for (const crossing of crossings) {
+    for (let stripe = 0; stripe < 6; stripe += 1) {
+      const along =
+        crossing.approach * (stripe - 2.5) * 0.43
+      const center = {
+        x: crossing.x + crossing.directionX * along,
+        z: crossing.z + crossing.directionZ * along,
+      }
+      appendRibbon(
+        whiteMarkingVertices,
+        [
+          {
+            x: center.x - crossing.acrossX * (crossing.width / 2 - 0.18),
+            z: center.z - crossing.acrossZ * (crossing.width / 2 - 0.18),
+          },
+          {
+            x: center.x + crossing.acrossX * (crossing.width / 2 - 0.18),
+            z: center.z + crossing.acrossZ * (crossing.width / 2 - 0.18),
+          },
+        ],
+        0.13,
+        ROAD_MARKING_Y,
       )
-      const before = road.points[Math.max(0, index - 1)]
-      const after = road.points[Math.min(road.points.length - 1, index + 1)]
-      const dx = after.x - before.x
-      const dz = after.z - before.z
-      const length = Math.hypot(dx, dz)
-      return {
-        road,
-        width: road.pointWidths[index],
-        flow: road.tags.oneway === '-1' ? -1 : 1,
-        directionX: length > 0 ? dx / length : 0,
-        directionZ: length > 0 ? dz / length : 0,
-      }
-    })
+    }
 
-    for (const {
-      road: mainRoad,
-      width,
-      flow,
-      directionX,
-      directionZ,
-    } of entries) {
-      if (!MAIN_ROADS.has(mainRoad.type)) continue
-      const hasCrossingRoad = entries.some(
-        ({ road, directionX: otherX, directionZ: otherZ }) =>
-          road.id !== mainRoad.id &&
-          Math.abs(directionX * otherX + directionZ * otherZ) < 0.82,
-      )
-      if (!hasCrossingRoad) continue
+    const stopCenter = {
+      x: crossing.x - crossing.directionX * crossing.approach * 2.1,
+      z: crossing.z - crossing.directionZ * crossing.approach * 2.1,
+    }
+    appendRibbon(
+      stopLineVertices,
+      [
+        {
+          x: stopCenter.x - crossing.acrossX * (crossing.width / 2 - 0.12),
+          z: stopCenter.z - crossing.acrossZ * (crossing.width / 2 - 0.12),
+        },
+        {
+          x: stopCenter.x + crossing.acrossX * (crossing.width / 2 - 0.12),
+          z: stopCenter.z + crossing.acrossZ * (crossing.width / 2 - 0.12),
+        },
+      ],
+      0.12,
+      ROAD_MARKING_Y,
+    )
 
-      const acrossX = -directionZ
-      const acrossZ = directionX
-      for (let stripe = 0; stripe < 6; stripe += 1) {
-        const along = (stripe - 2.5) * 0.62
-        const center = {
-          x: node.point.x + directionX * along,
-          z: node.point.z + directionZ * along,
-        }
-        appendRibbon(
-          whiteMarkingVertices,
-          [
-            {
-              x: center.x - acrossX * (width / 2 - 0.22),
-              z: center.z - acrossZ * (width / 2 - 0.22),
-            },
-            {
-              x: center.x + acrossX * (width / 2 - 0.22),
-              z: center.z + acrossZ * (width / 2 - 0.22),
-            },
-          ],
-          0.18,
-          ROAD_MARKING_Y,
-        )
-      }
-
-      const isOneWay =
-        mainRoad.tags.oneway === 'yes' ||
-        mainRoad.tags.oneway === '1' ||
-        mainRoad.tags.oneway === '-1'
-      const approaches = isOneWay ? [-flow] : [-1, 1]
-      for (const approach of approaches) {
-        const center = {
-          x: node.point.x + directionX * approach * 3.8,
-          z: node.point.z + directionZ * approach * 3.8,
-        }
-        appendRibbon(
-          stopLineVertices,
-          [
-            {
-              x: center.x - acrossX * (width / 2 - 0.12),
-              z: center.z - acrossZ * (width / 2 - 0.12),
-            },
-            {
-              x: center.x + acrossX * (width / 2 - 0.12),
-              z: center.z + acrossZ * (width / 2 - 0.12),
-            },
-          ],
-          0.12,
-          ROAD_MARKING_Y,
-        )
-      }
+    crossing.start = {
+      x: crossing.x - crossing.acrossX * crossing.sidewalkOffset,
+      z: crossing.z - crossing.acrossZ * crossing.sidewalkOffset,
+    }
+    crossing.end = {
+      x: crossing.x + crossing.acrossX * crossing.sidewalkOffset,
+      z: crossing.z + crossing.acrossZ * crossing.sidewalkOffset,
     }
   }
 
@@ -1240,6 +1457,8 @@ export function buildRoadGeometry(
     shoulderGeometry: createPositionGeometry(shoulderVertices),
     medianGeometry: createPositionGeometry(medianVertices),
     roads,
+    crossings,
+    walkwayPaths,
     junctionCount,
     junctionAreas,
     roadAreaIndex,
